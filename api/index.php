@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python لتجاوز Cloudflare + كاشيرة تلقائية
+ * النسخة الكاملة: TiDB Cloud + جسر Python لتجاوز Cloudflare + نظام ربط الكروبات /link
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -103,7 +103,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + جسر الكاشيرة (عبر api/cashier.py)
+// 3. دوال تلغرام + الكروبات + جسر الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -129,6 +129,80 @@ function editMsg($token, $chat_id, $msg_id, $text, $kb = null) {
     $data = ['chat_id' => $chat_id, 'message_id' => $msg_id, 'text' => $text, 'parse_mode' => 'HTML'];
     if ($kb) $data['reply_markup'] = $kb;
     return tgReq($token, 'editMessageText', $data);
+}
+
+function getGroupSlots() {
+    return [
+        'group_new_users'     => ['label' => 'مستخدمين جدد', 'field' => 'group_new_users'],
+        'group_new_accounts'  => ['label' => 'حسابات إيشانسي الجديدة', 'field' => 'group_new_accounts'],
+        'group_shamcash'      => ['label' => 'إيداعات شام كاش', 'field' => 'group_shamcash'],
+        'group_usdt'          => ['label' => 'إيداعات USDT', 'field' => 'group_usdt'],
+        'group_withdraws'     => ['label' => 'طلبات السحب', 'field' => 'group_withdraws'],
+        'group_site_ops'      => ['label' => 'تعبئة وسحب الموقع', 'field' => 'group_site_ops'],
+        'group_alerts'        => ['label' => 'الإيداعات المرفوضة والأعطال', 'field' => 'group_alerts'],
+        'group_support'       => ['label' => 'رسائل الدعم', 'field' => 'group_support'],
+    ];
+}
+
+function formatGroupStatusText($bot, $targetChatId = '') {
+    $slots = getGroupSlots();
+    $botTitle = htmlspecialchars($bot['name'] ?: 'بوت');
+    $txt = "🔗 <b>ربط الكروبات — {$botTitle}</b>\n";
+    if ($targetChatId !== '') {
+        $txt .= "🆔 آيدي الكروب الحالي: <code>{$targetChatId}</code>\n";
+    }
+    $txt .= "\n";
+
+    foreach ($slots as $key => $info) {
+        $val = trim((string)($bot[$info['field']] ?? ''));
+        if ($val === '' && $key === 'group_shamcash') {
+            $val = trim((string)($bot['group_deposits'] ?? ''));
+        }
+        $txt .= "📌 <b>{$info['label']}</b>\n";
+        if ($val !== '') {
+            $txt .= "✅ <code>{$val}</code>\n\n";
+        } else {
+            $txt .= "❌ غير مربوط\n\n";
+        }
+    }
+
+    $txt .= "ℹ️ للربط: ارفع البوت مشرف بالكروب، واكتب جوّاه <code>/link</code> واختار دوره.\n";
+    $txt .= "الكروب اللي مو مربوط بتوصل رسايله لخاص الأدمن الأساسي.";
+    return $txt;
+}
+
+function getLinkKeyboard($targetChatId) {
+    $cid = (string)$targetChatId;
+    return ['inline_keyboard' => [
+        [['text' => '👤 مستخدمين جدد', 'callback_data' => "lnk_group_new_users_{$cid}"], ['text' => '🎮 حسابات جديدة', 'callback_data' => "lnk_group_new_accounts_{$cid}"]],
+        [['text' => '🏦 إيداعات شام كاش', 'callback_data' => "lnk_group_shamcash_{$cid}"], ['text' => '💎 إيداعات USDT', 'callback_data' => "lnk_group_usdt_{$cid}"]],
+        [['text' => '📤 طلبات السحب', 'callback_data' => "lnk_group_withdraws_{$cid}"], ['text' => '🔄 تعبئة وسحب الموقع', 'callback_data' => "lnk_group_site_ops_{$cid}"]],
+        [['text' => '🚫 المرفوضة والأعطال', 'callback_data' => "lnk_group_alerts_{$cid}"], ['text' => '💬 رسائل الدعم', 'callback_data' => "lnk_group_support_{$cid}"]],
+        [['text' => '🗑️ إلغاء ربط هذا الكروب', 'callback_data' => "lnk_unlink_{$cid}"]]
+    ]];
+}
+
+function sendGroupAlert(&$db, $bot, $slotKey, $text, $kb = null) {
+    $slots = getGroupSlots();
+    $field = $slots[$slotKey]['field'] ?? $slotKey;
+    $target = trim((string)($bot[$field] ?? ''));
+
+    if ($target === '' && $slotKey === 'group_shamcash') {
+        $target = trim((string)($bot['group_deposits'] ?? ''));
+    }
+    if ($target === '' && in_array($slotKey, ['group_shamcash', 'group_usdt'])) {
+        $target = trim((string)($bot['group_deposits'] ?? ''));
+    }
+
+    if ($target !== '') {
+        return sendMsg($bot['token'], $target, $text, $kb);
+    }
+
+    $admins = $bot['admins'] ?? [];
+    if (!empty($admins)) {
+        return sendMsg($bot['token'], $admins[0], "⚠️ <i>(كروب غير مربوط — وصلت لخاص الأدمن)</i>\n\n" . $text, $kb);
+    }
+    return null;
 }
 
 function setState(&$db, $botId, $tgId, $step, $temp = []) {
@@ -232,7 +306,57 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         $msgId = $cb['message']['message_id'];
         $tgId = $cb['from']['id'];
         $uKey = "{$botId}_{$tgId}";
+        if (!isset($db['users'][$uKey])) {
+            $db['users'][$uKey] = [
+                'bot_id' => $botId, 'tg_id' => $tgId, 'username' => $cb['from']['username'] ?? '',
+                'full_name' => trim(($cb['from']['first_name'] ?? '') . ' ' . ($cb['from']['last_name'] ?? '')),
+                'balance' => 0, 'debt' => 0, 'site_username' => '', 'site_player_id' => '',
+                'referred_by' => 0, 'joined_at' => date('Y/n/j')
+            ];
+        }
         $user = &$db['users'][$uKey];
+
+        // أزرار ربط الكروبات (/link)
+        if (preg_match('/^lnk_(group_[a-z_]+)_(-?\d+)$/', $data, $m)) {
+            if (!$isAdmin($tgId)) {
+                tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => 'هذا الأمر للمشرفين فقط.', 'show_alert' => true]);
+                exit('OK');
+            }
+            $slotKey = $m[1];
+            $targetCid = $m[2];
+            $slots = getGroupSlots();
+            if (isset($slots[$slotKey])) {
+                $field = $slots[$slotKey]['field'];
+                $bot[$field] = $targetCid;
+                if ($slotKey === 'group_shamcash') {
+                    $bot['group_deposits'] = $targetCid;
+                }
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
+                tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => '✅ تم ربط الكروب بـ: ' . $slots[$slotKey]['label']]);
+            }
+            exit('OK');
+        }
+        elseif (preg_match('/^lnk_unlink_(-?\d+)$/', $data, $m)) {
+            if (!$isAdmin($tgId)) {
+                tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => 'هذا الأمر للمشرفين فقط.', 'show_alert' => true]);
+                exit('OK');
+            }
+            $targetCid = $m[1];
+            foreach (getGroupSlots() as $info) {
+                $f = $info['field'];
+                if ((string)($bot[$f] ?? '') === (string)$targetCid) {
+                    $bot[$f] = '';
+                }
+            }
+            if ((string)($bot['group_deposits'] ?? '') === (string)$targetCid) {
+                $bot['group_deposits'] = '';
+            }
+            saveDB($db);
+            editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
+            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => '🗑️ تم إلغاء ربط هذا الكروب']);
+            exit('OK');
+        }
 
         if ($data === 'u_home') {
             setState($db, $botId, $tgId, '');
@@ -276,7 +400,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $mTxt .= "🔹 <b>{$pm['name']}</b>: <code>{$pm['address']}</code>\n";
                 }
             }
-            if (!$mTxt) $mTxt = "شام كاش / سيريتيل كاش";
+            if (!$mTxt) $mTxt = "شام كاش / سيريتيل كاش / USDT";
             sendMsg($token, $chatId, "💰 <b>شحن رصيد البوت</b>\n\nطرق الدفع المتاحة:\n{$mTxt}\nأرسل الآن <b>رقم العملية / الحوالة</b>:");
         }
         elseif ($data === 'u_withdraw') {
@@ -359,6 +483,9 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 saveDB($db);
                 editMsg($token, $chatId, $msgId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>\nاختر القسم:", getAdminMainKeyboard($bot));
             }
+            elseif ($data === 'a_groups') {
+                editMsg($token, $chatId, $msgId, formatGroupStatusText($bot), ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
+            }
             elseif ($data === 'a_money') {
                 $dep = array_sum(array_map(fn($t) => ($t['bot_id']==$botId && $t['type']=='deposit' && $t['status']=='approved') ? $t['amount'] : 0, $db['transactions']));
                 $wit = array_sum(array_map(fn($t) => ($t['bot_id']==$botId && $t['type']=='withdraw' && $t['status']=='approved') ? $t['amount'] : 0, $db['transactions']));
@@ -418,8 +545,20 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         $text = trim($msg['text'] ?? '');
         $fullName = trim(($msg['from']['first_name'] ?? '') . ' ' . ($msg['from']['last_name'] ?? ''));
 
+        // أمر /link داخل الكروب لربط الكروب بأحد الأقسام
+        $cmdClean = strtolower(preg_replace('/@.+$/', '', $text));
+        if ($cmdClean === '/link' && $chatId < 0) {
+            if (!$isAdmin($tgId)) {
+                sendMsg($token, $chatId, "❌ هذا الأمر مخصص لمشرفي البوت فقط.");
+                exit('OK');
+            }
+            sendMsg($token, $chatId, formatGroupStatusText($bot, $chatId), getLinkKeyboard($chatId));
+            exit('OK');
+        }
+
         $uKey = "{$botId}_{$tgId}";
-        if (!isset($db['users'][$uKey])) {
+        $isNewUser = !isset($db['users'][$uKey]);
+        if ($isNewUser) {
             $refBy = (strpos($text, '/start ') === 0) ? (int)str_replace('/start ', '', $text) : 0;
             if ($refBy === $tgId) $refBy = 0;
             $db['users'][$uKey] = [
@@ -428,6 +567,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 'referred_by' => $refBy, 'joined_at' => date('Y/n/j')
             ];
             saveDB($db);
+            sendGroupAlert($db, $bot, 'group_new_users', "👤 <b>مستخدم جديد انضم للبوت</b>\nالاسم: " . htmlspecialchars($fullName) . "\n🆔 ID: <code>{$tgId}</code>");
         }
         $user = &$db['users'][$uKey];
 
@@ -491,8 +631,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         $user['site_player_id'] = $res['data']['result']['playerId'] ?? '';
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ <b>تم إنشاء حسابك بنجاح!</b>\n\n👤 اسم المستخدم: <code>{$newUsername}</code>\n🔐 كلمة المرور: <code>{$newPassword}</code>\n🌐 الرابط: " . ($bot['site_url'] ?: 'https://www.ichancy300.com'), getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_new_accounts', "🎮 <b>حساب إيشانسي جديد</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🔑 الحساب: <code>{$newUsername}</code>");
                     } else {
                         sendMsg($token, $chatId, "❌ <b>تعذر إنشاء الحساب على الكاشيرة:</b>\n" . htmlspecialchars($res['error'] ?? 'تأكد من بيانات الكاشيرة أو البروكسي'), getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_alerts', "🚫 <b>فشل إنشاء حساب إيشانسي</b>\n👤 {$fullName} (<code>{$tgId}</code>)\nالسبب: " . htmlspecialchars($res['error'] ?? ''));
                     }
                 }
             }
@@ -512,6 +654,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         $user['balance'] -= $amt;
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم شحن حسابك بالموقع (<code>{$user['site_username']}</code>) بمبلغ <b>" . number_format($amt) . "</b> بنجاح!", getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>تعبئة حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المبلغ: <b>" . number_format($amt) . "</b>");
                     } else {
                         sendMsg($token, $chatId, "❌ فشل الشحن للموقع (تم الحفاظ على رصيدك): " . htmlspecialchars($res['error'] ?? ''), getUserMainKeyboard($bot));
                     }
@@ -533,6 +676,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         $user['balance'] += $amt;
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم سحب <b>" . number_format($amt) . "</b> من حسابك بالموقع وإضافته لرصيد البوت!", getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المبلغ: <b>" . number_format($amt) . "</b>");
                     } else {
                         sendMsg($token, $chatId, "❌ فشل السحب من الموقع: " . htmlspecialchars($res['error'] ?? ''), getUserMainKeyboard($bot));
                     }
@@ -584,10 +728,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 ];
                 setState($db, $botId, $tgId, '');
                 sendMsg($token, $chatId, "⏳ تم إرسال طلب الإيداع رقم <b>#{$txId}</b> للمراجعة.", getUserMainKeyboard($bot));
-                if (!empty($bot['group_deposits'])) {
-                    $kb = ['inline_keyboard' => [[['text' => '✅ قبول', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض', 'callback_data' => "reject_tx_{$txId}"]]]];
-                    sendMsg($token, $bot['group_deposits'], "📥 <b>طلب إيداع #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🧾 الحوالة: <code>{$ref}</code>", $kb);
-                }
+
+                $kb = ['inline_keyboard' => [[['text' => '✅ قبول', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض', 'callback_data' => "reject_tx_{$txId}"]]]];
+                $alertBody = "📥 <b>طلب إيداع #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🧾 الحوالة: <code>{$ref}</code>";
+                $isUsdt = (stripos($ref, '0x') === 0 || stripos($ref, 'usdt') !== false || stripos($ref, 'trc') !== false);
+                sendGroupAlert($db, $bot, $isUsdt ? 'group_usdt' : 'group_shamcash', $alertBody, $kb);
             }
             elseif ($state['step'] === 'await_withdraw_amount') {
                 $amt = (float)$text;
@@ -609,10 +754,9 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 ];
                 setState($db, $botId, $tgId, '');
                 sendMsg($token, $chatId, "🧾 تم تسجيل طلب السحب <b>#{$txId}</b> بمبلغ صافي <b>" . number_format($net) . "</b>.", getUserMainKeyboard($bot));
-                if (!empty($bot['group_withdraws'])) {
-                    $kb = ['inline_keyboard' => [[['text' => '✅ تم التحويل', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض وإرجاع', 'callback_data' => "reject_tx_{$txId}"]]]];
-                    sendMsg($token, $bot['group_withdraws'], "📤 <b>طلب سحب #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 الصافي: " . number_format($net) . "\n💳 المحفظة: <code>{$text}</code>", $kb);
-                }
+
+                $kb = ['inline_keyboard' => [[['text' => '✅ تم التحويل', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض وإرجاع', 'callback_data' => "reject_tx_{$txId}"]]]];
+                sendGroupAlert($db, $bot, 'group_withdraws', "📤 <b>طلب سحب #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 الصافي: " . number_format($net) . "\n💳 المحفظة: <code>{$text}</code>", $kb);
             }
             elseif ($state['step'] === 'await_gift_code') {
                 $ok = false;
@@ -626,9 +770,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             elseif ($state['step'] === 'await_support') {
                 setState($db, $botId, $tgId, '');
-                if (!empty($bot['group_support'])) {
-                    sendMsg($token, $bot['group_support'], "💬 <b>رسالة دعم جديدة</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n\n{$text}");
-                }
+                sendGroupAlert($db, $bot, 'group_support', "💬 <b>رسالة دعم جديدة</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n\n{$text}");
                 sendMsg($token, $chatId, "✅ تم إرسال رسالتك للدعم الفني.", getUserMainKeyboard($bot));
             }
         }
@@ -668,7 +810,8 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
             'deposit_bonus_pct' => 20, 'withdraw_fee_pct' => 10, 'ref_pct' => 5, 'min_active_refs' => 3,
             'usd_rate' => 150, 'cashback_pct' => 5, 'wheel_min_deposit' => 10000, 'max_debt' => 10000,
             'terms_text' => '', 'offers_text' => '', 'maintenance_msg' => 'البوت متوقف حالياً للصيانة، حاول لاحقاً 🙏',
-            'group_deposits' => '', 'group_withdraws' => '', 'group_alerts' => '', 'group_support' => '',
+            'group_new_users' => '', 'group_new_accounts' => '', 'group_shamcash' => '', 'group_usdt' => '',
+            'group_deposits' => '', 'group_withdraws' => '', 'group_site_ops' => '', 'group_alerts' => '', 'group_support' => '',
             'admins' => [], 'payment_methods' => [
                 ['name' => 'شام كاش سوري', 'address' => '', 'type' => 'both', 'active' => 1],
                 ['name' => 'سيريتيل كاش', 'address' => '', 'type' => 'both', 'active' => 1]
@@ -736,9 +879,16 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 saveDB($db); $flash = "✅ تم تحديث طرق الدفع";
             }
             if (isset($_POST['save_groups'])) {
-                $b['group_deposits'] = $_POST['group_deposits']; $b['group_withdraws'] = $_POST['group_withdraws'];
-                $b['group_alerts'] = $_POST['group_alerts']; $b['group_support'] = $_POST['group_support'];
-                saveDB($db); $flash = "✅ تم حفظ آيديات الكروبات";
+                $b['group_new_users']    = trim($_POST['group_new_users'] ?? '');
+                $b['group_new_accounts'] = trim($_POST['group_new_accounts'] ?? '');
+                $b['group_shamcash']     = trim($_POST['group_shamcash'] ?? '');
+                $b['group_usdt']         = trim($_POST['group_usdt'] ?? '');
+                $b['group_withdraws']    = trim($_POST['group_withdraws'] ?? '');
+                $b['group_site_ops']     = trim($_POST['group_site_ops'] ?? '');
+                $b['group_alerts']       = trim($_POST['group_alerts'] ?? '');
+                $b['group_support']      = trim($_POST['group_support'] ?? '');
+                $b['group_deposits']     = $b['group_shamcash'];
+                saveDB($db); $flash = "✅ تم حفظ ربط الكروبات بنجاح";
             }
             if (isset($_POST['add_admin']) && !empty($_POST['admin_id'])) {
                 $b['admins'][] = trim($_POST['admin_id']);
@@ -811,6 +961,7 @@ $botTab = $_GET['tab'] ?? 'overview';
         th { color:var(--muted); font-weight:600; }
         .alert { background:var(--green-bg); border:1px solid var(--green); color:var(--green); padding:12px; border-radius:10px; margin-bottom:14px; font-size:14px; }
         .stat-val { font-size:24px; font-weight:800; color:#fff; margin-top:4px; }
+        .hint-box { background:#090d16; border:1px solid #1f2937; border-radius:10px; padding:12px; font-size:12.5px; color:var(--muted); line-height:1.7; margin-bottom:14px; }
     </style>
 </head>
 <body>
@@ -928,7 +1079,7 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
                         <label>رابط الكاشيرة</label><input name="cashier_url" value="<?= htmlspecialchars($b['cashier_url']) ?>">
                         <label>الإيميل / اسم المستخدم</label><input name="cashier_user" value="<?= htmlspecialchars($b['cashier_user']) ?>">
-                        <label>كلمة السر (اتركها فارغة لإبقاء الحالية)</label><input name="cashier_pass" type="password">
+                        <label>كلمة السر</label><input name="cashier_pass" type="text" value="<?= htmlspecialchars($b['cashier_pass']) ?>">
                         <div class="grid2">
                             <div><label>Parent ID</label><input name="parent_id" value="<?= htmlspecialchars($b['parent_id']) ?>"></div>
                             <div><label>رمز العملة</label><input name="currency" value="<?= htmlspecialchars($b['currency']) ?>"></div>
@@ -979,21 +1130,55 @@ $botTab = $_GET['tab'] ?? 'overview';
 
             <?php elseif ($botTab === 'groups'): ?>
                 <div class="card">
-                    <h3>الكروبات</h3>
+                    <h3>🔗 ربط الكروبات</h3>
+                    <div class="hint-box">
+                        ℹ️ للربط: ارفع البوت مشرف بالكروب، واكتب جوّاه <code>/link</code> واختار دوره.<br>
+                        الكروب اللي مو مربوط بتوصل رسايله لخاص الأدمن الأساسي.
+                    </div>
                     <form method="POST">
                         <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
-                        <label>كروب الإيداعات</label><input name="group_deposits" value="<?= htmlspecialchars($b['group_deposits']) ?>" placeholder="-100...">
-                        <label>كروب السحوبات</label><input name="group_withdraws" value="<?= htmlspecialchars($b['group_withdraws']) ?>" placeholder="-100...">
-                        <label>كروب الإيداعات المرفوضة والأعطال</label><input name="group_alerts" value="<?= htmlspecialchars($b['group_alerts']) ?>" placeholder="-100...">
-                        <label>كروب رسائل الدعم</label><input name="group_support" value="<?= htmlspecialchars($b['group_support']) ?>" placeholder="-100...">
-                        <button name="save_groups" class="btn">💾 حفظ</button>
+                        <div class="grid2">
+                            <div>
+                                <label>👤 مستخدمين جدد</label>
+                                <input name="group_new_users" value="<?= htmlspecialchars($b['group_new_users'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>🎮 حسابات إيشانسي الجديدة</label>
+                                <input name="group_new_accounts" value="<?= htmlspecialchars($b['group_new_accounts'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>🏦 إيداعات شام كاش</label>
+                                <input name="group_shamcash" value="<?= htmlspecialchars($b['group_shamcash'] ?? ($b['group_deposits'] ?? '')) ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>💎 إيداعات USDT</label>
+                                <input name="group_usdt" value="<?= htmlspecialchars($b['group_usdt'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>📤 طلبات السحب</label>
+                                <input name="group_withdraws" value="<?= htmlspecialchars($b['group_withdraws'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>🔄 تعبئة وسحب الموقع</label>
+                                <input name="group_site_ops" value="<?= htmlspecialchars($b['group_site_ops'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>🚫 الإيداعات المرفوضة والأعطال</label>
+                                <input name="group_alerts" value="<?= htmlspecialchars($b['group_alerts'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                            <div>
+                                <label>💬 رسائل الدعم</label>
+                                <input name="group_support" value="<?= htmlspecialchars($b['group_support'] ?? '') ?>" placeholder="-100... أو غير مربوط">
+                            </div>
+                        </div>
+                        <button name="save_groups" class="btn">💾 حفظ ربط الكروبات</button>
                     </form>
                 </div>
 
             <?php elseif ($botTab === 'admins'): ?>
                 <div class="card">
                     <h3>المشرفين على تلغرام</h3>
-                    <p style="color:var(--muted); font-size:13px;">المشرف يقدر يفتح <code>/admin</code> بالبوت ويدير الطلبات.</p>
+                    <p style="color:var(--muted); font-size:13px;">المشرف يقدر يفتح <code>/admin</code> بالبوت ويدير الطلبات ويربط الكروبات بأمر <code>/link</code>.</p>
                     <form method="POST" style="display:flex; gap:8px;">
                         <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
                         <input name="admin_id" placeholder="123456789" style="margin:0;">
