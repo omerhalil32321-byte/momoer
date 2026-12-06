@@ -6,6 +6,10 @@
   },
   "routes": [
     {
+      "src": "/api/cashier",
+      "dest": "/api/cashier.py"
+    },
+    {
       "src": "/(.*)",
       "dest": "/api/index.php"
     }
