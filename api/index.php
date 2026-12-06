@@ -94,7 +94,7 @@ function saveDB($db) {
 
 $db = loadDB();
 
-function getBotById(&$db, $id) {
+function &getBotById(&$db, $id) {
     foreach ($db['bots'] as &$b) {
         if ($b['id'] == $id) return $b;
     }
