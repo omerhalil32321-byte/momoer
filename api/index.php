@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + كاشيرة تلقائية + إهداء + دين + استرجاع سحب + منع تكرار الحوالات
+ * النسخة الكاملة: TiDB Cloud + جسر Python لتجاوز Cloudflare + كاشيرة تلقائية
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -103,7 +103,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + الكاشيرة (تسجيل دخول + إنشاء حساب + شحن وسحب)
+// 3. دوال تلغرام + جسر الكاشيرة (عبر api/cashier.py)
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -140,74 +140,35 @@ function getState($db, $botId, $tgId) {
     return $db['states']["{$botId}_{$tgId}"] ?? ['step' => '', 'temp' => []];
 }
 
-function cashierLogin(&$bot) {
-    $url = rtrim($bot['cashier_url'] ?: 'https://agents.ichancy200.com', '/') . '/global/api/User/signIn';
-    $payload = [
-        'username' => $bot['cashier_user'] ?? '',
-        'password' => $bot['cashier_pass'] ?? ''
-    ];
-    $cookieFile = sys_get_temp_dir() . '/cashier_cookie_' . $bot['id'] . '.txt';
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode($payload),
-        CURLOPT_HTTPHEADER => [
-            'Content-Type: application/json',
-            'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0 Safari/537.36'
-        ],
-        CURLOPT_COOKIEJAR => $cookieFile,
-        CURLOPT_COOKIEFILE => $cookieFile,
-        CURLOPT_TIMEOUT => 15,
-        CURLOPT_SSL_VERIFYPEER => false
-    ]);
-    if (!empty($bot['proxy_url'])) curl_setopt($ch, CURLOPT_PROXY, $bot['proxy_url']);
-    $res = curl_exec($ch);
-    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $json = json_decode($res, true);
-    if (!empty($json['result']['token'])) {
-        $bot['cashier_token'] = $json['result']['token'];
-    }
-    return ($code >= 200 && $code < 300);
-}
-
 function cashierReq(&$bot, $endpoint, $payload = []) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'error' => 'بيانات الكاشيرة غير مكتملة في لوحة التحكم'];
     }
-    cashierLogin($bot);
-
-    $url = rtrim($bot['cashier_url'] ?: 'https://agents.ichancy200.com', '/') . '/global/api/' . ltrim($endpoint, '/');
-    $cookieFile = sys_get_temp_dir() . '/cashier_cookie_' . $bot['id'] . '.txt';
-    $headers = [
-        'Content-Type: application/json',
-        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0 Safari/537.36'
+    $bridgeUrl = rtrim(BASE_URL, '/') . '/api/cashier';
+    $body = [
+        'cashier_url'  => $bot['cashier_url'] ?: 'https://agents.ichancy200.com',
+        'cashier_user' => $bot['cashier_user'],
+        'cashier_pass' => $bot['cashier_pass'],
+        'endpoint'     => $endpoint,
+        'payload'      => $payload,
+        'proxy_url'    => $bot['proxy_url'] ?? ''
     ];
-    if (!empty($bot['cashier_token'])) $headers[] = 'Authorization: Bearer ' . $bot['cashier_token'];
-
-    $ch = curl_init($url);
+    $ch = curl_init($bridgeUrl);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode($payload),
-        CURLOPT_HTTPHEADER => $headers,
-        CURLOPT_COOKIEFILE => $cookieFile,
-        CURLOPT_TIMEOUT => 15,
+        CURLOPT_POSTFIELDS => json_encode($body),
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        CURLOPT_TIMEOUT => 25,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
-    if (!empty($bot['proxy_url'])) curl_setopt($ch, CURLOPT_PROXY, $bot['proxy_url']);
     $res = curl_exec($ch);
-    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
     curl_close($ch);
 
     $data = json_decode($res, true);
-    if ($code >= 200 && $code < 300 && !empty($data) && empty($data['notification'][0]['isError'])) {
-        return ['ok' => true, 'data' => $data];
-    }
-    $errMsg = $data['notification'][0]['content'] ?? $data['message'] ?? "HTTP {$code}";
-    return ['ok' => false, 'code' => $code, 'error' => $errMsg];
+    if (is_array($data)) return $data;
+    return ['ok' => false, 'error' => $err ?: 'استجابة غير صالحة من جسر الكاشيرة'];
 }
 
 function getUserMainKeyboard($bot) {
@@ -410,7 +371,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             elseif ($data === 'a_check_cashier') {
                 $chk = cashierReq($bot, 'Agent/getAgentWallet', []);
-                $st = $chk['ok'] ? '🟢 الكاشيرة متصلة وتعمل بنجاح' : '🔴 تعذر الاتصال بالكاشيرة: ' . ($chk['error'] ?? '');
+                $st = $chk['ok'] ? '🟢 الكاشيرة متصلة وتعمل بنجاح (' . ($chk['method'] ?? '') . ')' : '🔴 تعذر الاتصال بالكاشيرة: ' . ($chk['error'] ?? '');
                 editMsg($token, $chatId, $msgId, "🔌 <b>فحص الكاشيرة</b>\n\nالحالة: {$st}", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             }
             else {
