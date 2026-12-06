@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python + حفظ كلمة سر الزبون + تحقق وقبول وتصريف تلقائي API SYRIA
+ * النسخة الكاملة: TiDB Cloud + جسر Python + توثيق API SYRIA الكامل + تصريف USD/SYP بسعر البوت + منع تكرار العمليات + حفظ كلمة سر الزبون
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -20,8 +20,7 @@ define('DB_USER', getenv('DB_USER') ?: '2X5SDg78nn7MFHg.root');
 define('DB_PASS', getenv('DB_PASS') ?: 'nydzYXONG5ohkttu');
 define('DB_NAME', getenv('DB_NAME') ?: 'test');
 
-// إعدادات افتراضية لـ API SYRIA (يمكن تعديلها أو تخصيصها لكل بوت)
-define('API_SYRIA_BASE_URL', getenv('API_SYRIA_BASE_URL') ?: 'https://api.syria-pay.example/v1');
+define('APISYRIA_BASE_URL', getenv('APISYRIA_BASE_URL') ?: 'https://apisyria.com/api/v1');
 
 $proto = (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) ? $_SERVER['HTTP_X_FORWARDED_PROTO'] : 'https';
 $host  = $_SERVER['HTTP_HOST'] ?? 'localhost';
@@ -73,6 +72,8 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'proxy_url' => '',
         'api_syria_key' => '',
         'api_syria_url' => '',
+        'syriatel_pin' => '',
+        'shamcash_confirm_code' => '',
         'auto_approve_syria' => 1,
         'auto_payout_syria' => 0,
         'site_url' => 'https://www.ichancy300.com',
@@ -227,134 +228,274 @@ function editMsg($token, $chat_id, $msg_id, $text, $kb = null) {
     return tgReq($token, 'editMessageText', $data);
 }
 
-function detectSyriaProvider($methodName, $refText = '') {
-    $comb = strtolower($methodName . ' ' . $refText);
-    if (strpos($comb, 'syriatel') !== false || strpos($comb, 'سيريتيل') !== false || strpos($comb, 'mtn') !== false) {
-        return 'syriatel_cash';
-    }
-    if (strpos($comb, 'sham') !== false || strpos($comb, 'شام') !== false) {
-        return 'sham_cash';
-    }
-    return 'auto';
+function generateUuidV4() {
+    $data = random_bytes(16);
+    $data[6] = chr(ord($data[6]) & 0x0f | 0x40);
+    $data[8] = chr(ord($data[8]) & 0x3f | 0x80);
+    return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
 }
 
-/**
- * التحقق التلقائي من حوالة شام كاش أو سيريتيل كاش عبر API SYRIA
- * ملاحظة: إذا احتجت ربط شكل استجابة معيّن لمزوّدك، عدّل استخراج الحقول عند [API_SYRIA_CHECK_HOOK].
- */
-function apiSyriaVerifyTransfer($bot, $refNumber, $methodName = '') {
+function isDuplicateTxRef(&$db, $botId, $refText) {
+    $normRef = strtolower(trim((string)$refText));
+    if ($normRef === '') return false;
+    if (in_array("{$botId}_{$normRef}", $db['deposit_refs'] ?? [], true)) {
+        return true;
+    }
+    foreach ($db['transactions'] as $tx) {
+        if (($tx['bot_id'] ?? 0) == $botId && strtolower(trim((string)($tx['ref_number'] ?? ''))) === $normRef) {
+            if (($tx['status'] ?? '') !== 'rejected' && ($tx['status'] ?? '') !== 'cancelled') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function convertUsdToBotCurrency($bot, $amount, $currency = '') {
+    $rate = (float)($bot['usd_rate'] ?? 150);
+    if ($rate <= 0) $rate = 150;
+    $currUpper = strtoupper(trim((string)$currency));
+    if (in_array($currUpper, ['USD', 'USDT', 'USDC'], true)) {
+        return round((float)$amount * $rate, 2);
+    }
+    return (float)$amount;
+}
+
+function convertBotCurrencyToUsd($bot, $amount) {
+    $rate = (float)($bot['usd_rate'] ?? 150);
+    if ($rate <= 0) $rate = 150;
+    return round((float)$amount / $rate, 2);
+}
+
+function apiSyriaRequest($bot, $method, $queryParams = [], $postFields = [], $isJsonBody = false, $idempotencyKey = '') {
     $apiKey = trim((string)($bot['api_syria_key'] ?? ''));
     if ($apiKey === '') {
-        return ['verified' => false, 'reason' => 'مفتاح API SYRIA غير مضبوط'];
+        return ['ok' => false, 'http' => 0, 'error' => 'مفتاح API SYRIA غير مضبوط'];
     }
+    $baseUrl = rtrim(trim((string)($bot['api_syria_url'] ?? '')) ?: APISYRIA_BASE_URL, '/');
+    $url = $baseUrl . (!empty($queryParams) ? ('?' . http_build_query($queryParams)) : '');
 
-    $provider = detectSyriaProvider($methodName, $refNumber);
-    $baseUrl  = rtrim(trim((string)($bot['api_syria_url'] ?? '')) ?: API_SYRIA_BASE_URL, '/');
-    $url      = $baseUrl . '/check-transfer';
-
-    // [API_SYRIA_CHECK_HOOK]
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode([
-            'api_key'   => $apiKey,
-            'provider'  => $provider,
-            'ref'       => $refNumber,
-            'reference' => $refNumber
-        ]),
-        CURLOPT_HTTPHEADER => [
-            'Content-Type: application/json',
-            'Authorization: Bearer ' . $apiKey,
-            'X-API-Key: ' . $apiKey
-        ],
-        CURLOPT_TIMEOUT => 15,
-        CURLOPT_SSL_VERIFYPEER => false
-    ]);
-    $res  = curl_exec($ch);
-    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err  = curl_error($ch);
-    curl_close($ch);
-
-    if ($code < 200 || $code >= 300 || !$res) {
-        return ['verified' => false, 'reason' => $err ?: "استجابة API SYRIA (HTTP {$code})"];
-    }
-
-    $json = json_decode($res, true);
-    if (!is_array($json)) {
-        return ['verified' => false, 'reason' => 'صيغة استجابة غير صالحة من API SYRIA'];
-    }
-
-    $isOk = !empty($json['ok']) || !empty($json['success']) || !empty($json['valid']) || (($json['status'] ?? '') === 'verified');
-    $amount = $json['amount'] ?? $json['data']['amount'] ?? null;
-    $ageMin = $json['age_minutes'] ?? $json['data']['age_minutes'] ?? 0;
-
-    if (!$isOk || !is_numeric($amount) || (float)$amount <= 0) {
-        return ['verified' => false, 'reason' => $json['message'] ?? 'تعذر تأكيد الحوالة تلقائياً'];
-    }
-
-    $maxAgeMin = (float)($bot['ref_check_age_min'] ?? 0);
-    if ($maxAgeMin > 0 && is_numeric($ageMin) && (float)$ageMin > $maxAgeMin) {
-        return ['verified' => false, 'reason' => "الحوالة أقدم من الحد المسموح ({$maxAgeMin} دقيقة)"];
-    }
-
-    return [
-        'verified' => true,
-        'provider' => $provider,
-        'amount'   => (float)$amount,
-        'raw'      => $json
+    $headers = [
+        'X-Api-Key: ' . $apiKey,
+        'Accept: application/json'
     ];
-}
-
-/**
- * السحب / التصريف التلقائي عبر API SYRIA (محاولة واحدة فقط دون تكرار تلقائي)
- * ملاحظة: إذا احتجت ربط شكل استجابة معيّن لمزوّدك، عدّل التحقق عند [API_SYRIA_PAYOUT_HOOK].
- */
-function apiSyriaAutoPayout($bot, $walletAddress, $netAmount, $methodName = '') {
-    $apiKey = trim((string)($bot['api_syria_key'] ?? ''));
-    if ($apiKey === '') {
-        return ['ok' => false, 'error' => 'مفتاح API SYRIA غير مضبوط'];
+    if ($idempotencyKey !== '') {
+        $headers[] = 'Idempotency-Key: ' . $idempotencyKey;
     }
 
-    $provider = detectSyriaProvider($methodName, $walletAddress);
-    $baseUrl  = rtrim(trim((string)($bot['api_syria_url'] ?? '')) ?: API_SYRIA_BASE_URL, '/');
-    $url      = $baseUrl . '/send-transfer';
-
-    // [API_SYRIA_PAYOUT_HOOK]
     $ch = curl_init($url);
-    curl_setopt_array($ch, [
+    $opts = [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => json_encode([
-            'api_key'  => $apiKey,
-            'provider' => $provider,
-            'wallet'   => $walletAddress,
-            'to'       => $walletAddress,
-            'amount'   => (float)$netAmount
-        ]),
-        CURLOPT_HTTPHEADER => [
-            'Content-Type: application/json',
-            'Authorization: Bearer ' . $apiKey,
-            'X-API-Key: ' . $apiKey
-        ],
         CURLOPT_TIMEOUT => 20,
         CURLOPT_SSL_VERIFYPEER => false
-    ]);
+    ];
+
+    if (strtoupper($method) === 'POST') {
+        $opts[CURLOPT_POST] = true;
+        if ($isJsonBody) {
+            $headers[] = 'Content-Type: application/json';
+            $opts[CURLOPT_POSTFIELDS] = is_string($postFields) ? $postFields : json_encode($postFields, JSON_UNESCAPED_UNICODE);
+        } else {
+            $opts[CURLOPT_POSTFIELDS] = http_build_query($postFields);
+        }
+    }
+
+    $opts[CURLOPT_HTTPHEADER] = $headers;
+    curl_setopt_array($ch, $opts);
+
     $res  = curl_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $err  = curl_error($ch);
     curl_close($ch);
 
-    if ($code < 200 || $code >= 300 || !$res) {
-        return ['ok' => false, 'error' => $err ?: "فشل التصريف التلقائي (HTTP {$code})"];
+    $json = json_decode($res, true);
+    if ($code >= 200 && $code < 300 && is_array($json) && !empty($json['success'])) {
+        return ['ok' => true, 'http' => $code, 'data' => $json['data'] ?? [], 'raw' => $json];
     }
 
-    $json = json_decode($res, true);
-    $ok = is_array($json) && (!empty($json['ok']) || !empty($json['success']) || (($json['status'] ?? '') === 'sent'));
-    if ($ok) {
-        return ['ok' => true, 'tx_ref' => $json['tx_id'] ?? $json['ref'] ?? ''];
+    $errMsg = is_array($json) && !empty($json['error']) ? $json['error'] : ($err ?: "HTTP {$code}");
+    return ['ok' => false, 'http' => $code, 'error' => $errMsg, 'raw' => $json];
+}
+
+function getApiSyriaAccounts($bot) {
+    $res = apiSyriaRequest($bot, 'GET', ['resource' => 'accounts', 'action' => 'list']);
+    if (!empty($res['ok']) && is_array($res['data'] ?? null)) {
+        return $res['data'];
     }
-    return ['ok' => false, 'error' => $json['message'] ?? 'نتيجة التحويل التلقائي غير مؤكدة'];
+    return [];
+}
+
+function isTxWithinAgeLimit($bot, $dtStr) {
+    $maxAgeMin = (float)($bot['ref_check_age_min'] ?? 0);
+    if ($maxAgeMin <= 0 || empty($dtStr)) return true;
+    $ts = strtotime((string)$dtStr);
+    if ($ts === false) return true;
+    $ageMinutes = (time() - $ts) / 60;
+    return $ageMinutes <= $maxAgeMin;
+}
+
+/**
+ * التحقق التلقائي من عملية واردة (شام كاش / سيريتيل كاش / USDT) عبر API SYRIA
+ * وتحويل USD/USDT إلى عملة البوت عبر usd_rate عند الحاجة.
+ */
+function apiSyriaVerifyTransfer($bot, $refNumber, $methodName = '') {
+    $refClean = trim((string)$refNumber);
+    if ($refClean === '') {
+        return ['verified' => false, 'reason' => 'رقم العملية فارغ'];
+    }
+
+    $accList = getApiSyriaAccounts($bot);
+    $comb = strtolower($methodName . ' ' . $refClean);
+
+    // 1) فحص USDT (BEP20 / TRC20)
+    $isUsdtRef = (preg_match('/^0x[a-fA-F0-9]{64}$/', $refClean) || preg_match('/^[a-fA-F0-9]{64}$/', $refClean) || strpos($comb, 'usdt') !== false);
+    if ($isUsdtRef) {
+        foreach (['usdt-bep20' => 'bep20', 'usdt-trc20' => 'trc20'] as $listKey => $net) {
+            foreach ($accList[$listKey] ?? [] as $w) {
+                $addr = trim((string)($w['address'] ?? ''));
+                if ($addr === '') continue;
+                $r = apiSyriaRequest($bot, 'GET', [
+                    'resource' => 'usdt',
+                    'action'   => 'find_tx',
+                    'network'  => $net,
+                    'address'  => $addr,
+                    'tx'       => $refClean
+                ]);
+                if (!empty($r['ok']) && !empty($r['data']['transactions'][0])) {
+                    $txObj = $r['data']['transactions'][0];
+                    if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
+                        return ['verified' => false, 'reason' => 'العملية أقدم من المدة المسموحة'];
+                    }
+                    $rawAmt = (float)($txObj['amount'] ?? 0);
+                    $botAmt = convertUsdToBotCurrency($bot, $rawAmt, 'USDT');
+                    return [
+                        'verified'     => true,
+                        'provider'     => "usdt_{$net}",
+                        'raw_amount'   => $rawAmt,
+                        'raw_currency' => 'USDT',
+                        'amount'       => $botAmt
+                    ];
+                }
+            }
+        }
+    }
+
+    // 2) فحص شام كاش (shamcash/find_tx)
+    if (strpos($comb, 'syriatel') === false && strpos($comb, 'سيريتيل') === false) {
+        foreach ($accList['shamcash'] ?? [] as $sc) {
+            $addr = trim((string)($sc['account_address'] ?? ''));
+            if ($addr === '') continue;
+            $r = apiSyriaRequest($bot, 'GET', [
+                'resource'        => 'shamcash',
+                'action'          => 'find_tx',
+                'account_address' => $addr,
+                'tx'              => $refClean
+            ]);
+            if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
+                $txObj = $r['data']['transaction'];
+                if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
+                    return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
+                }
+                $rawAmt = (float)($txObj['amount'] ?? 0);
+                $curr   = strtoupper((string)($txObj['currency'] ?? 'SYP'));
+                $botAmt = convertUsdToBotCurrency($bot, $rawAmt, $curr);
+                return [
+                    'verified'     => true,
+                    'provider'     => 'shamcash',
+                    'raw_amount'   => $rawAmt,
+                    'raw_currency' => $curr,
+                    'amount'       => $botAmt
+                ];
+            }
+        }
+    }
+
+    // 3) فحص سيريتيل كاش (syriatel/find_tx)
+    if (preg_match('/^\d{3,30}$/', $refClean)) {
+        foreach ($accList['syriatel'] ?? [] as $st) {
+            $gsm = trim((string)($st['gsm'] ?? ''));
+            if ($gsm === '') continue;
+            $r = apiSyriaRequest($bot, 'GET', [
+                'resource' => 'syriatel',
+                'action'   => 'find_tx',
+                'gsm'      => $gsm,
+                'tx'       => $refClean
+            ]);
+            if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
+                $txObj = $r['data']['transaction'];
+                if (!isTxWithinAgeLimit($bot, $txObj['date'] ?? '')) {
+                    return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
+                }
+                $rawAmt = (float)($txObj['amount'] ?? 0);
+                return [
+                    'verified'     => true,
+                    'provider'     => 'syriatel',
+                    'raw_amount'   => $rawAmt,
+                    'raw_currency' => 'SYP',
+                    'amount'       => $rawAmt
+                ];
+            }
+        }
+    }
+
+    return ['verified' => false, 'reason' => 'لم يتم العثور على العملية أو لم يتم تأكيدها بعد'];
+}
+
+/**
+ * التصريف / التحويل التلقائي الصادر عبر API SYRIA (شام كاش أو سيريتيل كاش)
+ * مع تحويل تلقائي بين الدولار والسوري حسب سعر البوت (usd_rate)
+ * ومنع التكرار التلقائي إذا كانت النتيجة غير مؤكدة.
+ */
+function apiSyriaAutoPayout($bot, $walletAddress, $botNetAmount, $methodName = '', $existingIdempotencyKey = '') {
+    $idemKey = $existingIdempotencyKey ?: generateUuidV4();
+    $accList = getApiSyriaAccounts($bot);
+    $comb = strtolower($methodName . ' ' . $walletAddress);
+
+    $isShamTarget = (strlen(trim($walletAddress)) >= 20 || strpos($comb, 'sham') !== false || strpos($comb, 'شام') !== false);
+    if ($isShamTarget && !empty($accList['shamcash'][0]['account_address'])) {
+        $srcAddr = $accList['shamcash'][0]['account_address'];
+        $useUsd  = (strpos($comb, 'usd') !== false);
+        $sendAmt = $useUsd ? convertBotCurrencyToUsd($bot, $botNetAmount) : (float)$botNetAmount;
+        $curr    = $useUsd ? 'USD' : 'SYP';
+
+        $postData = [
+            'idempotency_key' => $idemKey,
+            'account_address' => $srcAddr,
+            'receive_key'     => trim($walletAddress),
+            'amount'          => (string)$sendAmt,
+            'currency'        => $curr
+        ];
+        if (!empty($bot['shamcash_confirm_code'])) {
+            $postData['confirm_code'] = (string)$bot['shamcash_confirm_code'];
+        }
+
+        $res = apiSyriaRequest($bot, 'POST', ['resource' => 'shamcash', 'action' => 'transfer'], $postData, false, $idemKey);
+        if (!empty($res['ok'])) {
+            return ['ok' => true, 'idempotency_key' => $idemKey, 'sent_amount' => $sendAmt, 'currency' => $curr];
+        }
+        return ['ok' => false, 'uncertain' => true, 'idempotency_key' => $idemKey, 'error' => $res['error'] ?? 'تعذر تأكيد تحويل شام كاش'];
+    }
+
+    if (!empty($accList['syriatel'][0]['gsm']) && !empty($bot['syriatel_pin'])) {
+        $srcGsm  = $accList['syriatel'][0]['gsm'];
+        $sendAmt = (float)$botNetAmount;
+
+        $postData = [
+            'idempotency_key' => $idemKey,
+            'gsm'             => $srcGsm,
+            'to_gsm'          => trim($walletAddress),
+            'amount'          => (string)$sendAmt,
+            'pin_code'        => (string)$bot['syriatel_pin']
+        ];
+
+        $res = apiSyriaRequest($bot, 'POST', ['resource' => 'syriatel', 'action' => 'transfer_cash'], $postData, false, $idemKey);
+        if (!empty($res['ok'])) {
+            return ['ok' => true, 'idempotency_key' => $idemKey, 'sent_amount' => $sendAmt, 'currency' => 'SYP'];
+        }
+        return ['ok' => false, 'uncertain' => true, 'idempotency_key' => $idemKey, 'error' => $res['error'] ?? 'تعذر تأكيد تحويل سيريتيل كاش'];
+    }
+
+    return ['ok' => false, 'uncertain' => false, 'idempotency_key' => $idemKey, 'error' => 'تحقق من ربط الحساب أو PIN في API SYRIA'];
 }
 
 function getEditableSettingsMeta() {
@@ -376,7 +517,7 @@ function getEditableSettingsMeta() {
         'min_active_refs'           => ['label' => 'أقل عدد إحالات نشطة للأرباح', 'field' => 'min_active_refs', 'fmt' => 'num'],
         'ref_payout_days'           => ['label' => 'توزيع الإحالات كل (يوم)', 'field' => 'ref_payout_days', 'fmt' => 'num'],
         'site_transfer_rate'        => ['label' => 'سعر التحويل للموقع', 'field' => 'site_transfer_rate', 'fmt' => 'num'],
-        'usd_rate'                  => ['label' => 'سعر الدولار بالسوري (للتحقق التلقائي)', 'field' => 'usd_rate', 'fmt' => 'num'],
+        'usd_rate'                  => ['label' => 'سعر الدولار بالسوري (للتحقق والتصريف التلقائي)', 'field' => 'usd_rate', 'fmt' => 'num'],
     ];
 }
 
@@ -418,7 +559,7 @@ function getAdminSettingsKeyboard($bot) {
         [['text' => "🎯 أقل عدد إحالات نشطة للأرباح: " . $v('min_active_refs', 3), 'callback_data' => 'aset_edit_min_active_refs']],
         [['text' => "📅 توزيع الإحالات كل (يوم): " . $v('ref_payout_days', 10), 'callback_data' => 'aset_edit_ref_payout_days']],
         [['text' => "💱 سعر التحويل للموقع: " . $v('site_transfer_rate', 1), 'callback_data' => 'aset_edit_site_transfer_rate']],
-        [['text' => "💵 سعر الدولار بالسوري (للتحقق التلقائي): " . $v('usd_rate', 150), 'callback_data' => 'aset_edit_usd_rate']],
+        [['text' => "💵 سعر الدولار بالسوري (للتحقق والتصريف): " . $v('usd_rate', 150), 'callback_data' => 'aset_edit_usd_rate']],
         [['text' => $autoSyriaBtn, 'callback_data' => 'aset_tog_auto_approve_syria']],
         [['text' => $payoutSyriaBtn, 'callback_data' => 'aset_tog_auto_payout_syria']],
         [['text' => $botActiveBtn, 'callback_data' => 'aset_tog_is_active']],
@@ -571,18 +712,25 @@ function processTransactionDecision(&$db, &$bot, &$tx, $act) {
             sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة على إيداعك رقم <b>#{$txId}</b> وإضافة <b>" . number_format($tx['net_amount']) . "</b> إلى رصيدك.");
             return ['ok' => true, 'msg' => "✅ تم قبول الإيداع #{$txId}"];
         } else {
-            // طلب سحب: محاولة التصريف التلقائي إذا كان مفعلاً (محاولة واحدة بدون تكرار عند عدم التأكد)
+            // طلب سحب: تصريف تلقائي مرة واحدة فقط مع منع التكرار عند عدم تأكد النتيجة
             if (!empty($bot['auto_payout_syria']) && !empty($tx['wallet'])) {
-                $payRes = apiSyriaAutoPayout($bot, $tx['wallet'], $tx['net_amount'], $tx['method_name'] ?? '');
+                if (($tx['payout_status'] ?? '') === 'sent_auto') {
+                    return ['ok' => true, 'msg' => "✅ تم صرف السحب #{$txId} مسبقاً"];
+                }
+                $idem = $tx['idempotency_key'] ?? generateUuidV4();
+                $tx['idempotency_key'] = $idem;
+
+                $payRes = apiSyriaAutoPayout($bot, $tx['wallet'], $tx['net_amount'], $tx['method_name'] ?? '', $idem);
                 if (!empty($payRes['ok'])) {
                     $tx['payout_status'] = 'sent_auto';
-                    sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة وتحويل مبلغ السحب الصافي <b>" . number_format($tx['net_amount']) . "</b> إلى محفظتك (<code>" . htmlspecialchars($tx['wallet']) . "</code>) تلقائياً.");
+                    $sentInfo = isset($payRes['sent_amount']) ? " (" . fmtSettingVal($payRes['sent_amount']) . " " . ($payRes['currency'] ?? '') . ")" : "";
+                    sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة وتحويل مبلغ السحب الصافي <b>" . number_format($tx['net_amount']) . "</b>{$sentInfo} إلى محفظتك (<code>" . htmlspecialchars($tx['wallet']) . "</code>) تلقائياً.");
                     return ['ok' => true, 'msg' => "✅ تم قبول وصرف السحب #{$txId} تلقائياً"];
                 } else {
-                    $tx['payout_status'] = 'manual_required';
-                    sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة على طلب السحب رقم <b>#{$txId}</b> وسيتم إرسال الصافي <b>" . number_format($tx['net_amount']) . "</b> إلى محفظتك.");
-                    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>تنبيه سحب #{$txId}</b>\nتم قبول الطلب لكن التصريف التلقائي غير مؤكد (" . htmlspecialchars($payRes['error'] ?? '') . "). يرجى التحويل يدوياً للمحفظة <code>" . htmlspecialchars($tx['wallet']) . "</code>.");
-                    return ['ok' => true, 'msg' => "✅ تم قبول السحب #{$txId} (يحتاج إرسال يدوي)"];
+                    $tx['payout_status'] = 'uncertain_manual';
+                    sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة على طلب السحب رقم <b>#{$txId}</b> وسيتم تأكيد التحويل إلى محفظتك.");
+                    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>تنبيه سحب #{$txId} (عدم تكرار تلقائي)</b>\nنتيجة التصريف التلقائي غير مؤكدة (" . htmlspecialchars($payRes['error'] ?? '') . "). لم يتم تكرار الخصم أو التحويل تلقائياً — يرجى التحقق والإرسال يدوياً إلى <code>" . htmlspecialchars($tx['wallet']) . "</code>.");
+                    return ['ok' => true, 'msg' => "✅ تم قبول السحب #{$txId} (النتيجة غير مؤكدة — بانتظار المراجعة اليدوية)"];
                 }
             }
             sendMsg($token, $tx['tg_id'], "✅ تم تنفيذ طلب السحب رقم <b>#{$txId}</b>.");
@@ -761,7 +909,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $addr = htmlspecialchars($pm['address'] ?: 'غير محدد');
                 $pmBonus = ($pm['bonus_pct'] !== null && $pm['bonus_pct'] !== '') ? (float)$pm['bonus_pct'] : (float)($bot['deposit_bonus_pct'] ?? 0);
                 setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => $pm['name'], 'pm_bonus' => $pmBonus]);
-                sendMsg($token, $chatId, "💳 <b>شحن رصيد البوت — {$pm['name']}</b>\n\n📥 رقم / عنوان التحويل:\n<code>{$addr}</code>\n🎁 البونص المطبق: <b>{$pmBonus}%</b>\n\nقم بالتحويل ثم أرسل الآن <b>رقم العملية / الحوالة</b>:");
+                sendMsg($token, $chatId, "💳 <b>شحن رصيد البوت — {$pm['name']}</b>\n\n📥 رقم / عنوان التحويل:\n<code>{$addr}</code>\n🎁 البونص المطبق: <b>{$pmBonus}%</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nقم بالتحويل ثم أرسل الآن <b>رقم العملية / الحوالة</b>:");
             }
             tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
@@ -899,7 +1047,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             if (!empty($depMethods)) {
                 $depMethods[] = [['text' => '🔙 رجوع', 'callback_data' => 'u_home']];
-                editMsg($token, $chatId, $msgId, "💰 <b>شحن رصيد البوت</b>\nأقل مبلغ شحن: <b>" . fmtSettingVal($bot['min_deposit'] ?? 0) . "</b>\n\nاختر طريقة / حساب الإيداع للتحويل إليه:", ['inline_keyboard' => $depMethods]);
+                editMsg($token, $chatId, $msgId, "💰 <b>شحن رصيد البوت</b>\nأقل مبلغ شحن: <b>" . fmtSettingVal($bot['min_deposit'] ?? 0) . "</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nاختر طريقة / حساب الإيداع للتحويل إليه:", ['inline_keyboard' => $depMethods]);
             } else {
                 setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => 'شحن عام', 'pm_bonus' => (float)($bot['deposit_bonus_pct'] ?? 0)]);
                 sendMsg($token, $chatId, "💰 <b>شحن رصيد البوت</b>\n\nأرسل الآن <b>رقم العملية / الحوالة</b>:");
@@ -1301,11 +1449,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     sendMsg($token, $targetId, "🎁 وصلك إهداء بقيمة <b>" . fmtSettingVal($netToTarget) . "</b> من المستخدم <code>{$tgId}</code>!");
                 }
             }
-            // --- الإيداع مع منع تكرار رقم الحوالة + التحقق والقبول التلقائي عبر API SYRIA ---
+            // --- الإيداع مع منع تكرار رقم العملية + التحقق والقبول التلقائي عبر API SYRIA ---
             elseif ($state['step'] === 'await_deposit_ref') {
-                $refKey = "{$botId}_" . strtolower($text);
-                if (in_array($refKey, $db['deposit_refs'] ?? [])) {
-                    sendMsg($token, $chatId, "❌ رقم الحوالة هذا مستخدم مسبقاً! أرسل رقم حوالة جديد:");
+                if (isDuplicateTxRef($db, $botId, $text)) {
+                    sendMsg($token, $chatId, "❌ رقم العملية / الحوالة هذا مستخدم مسبقاً ولا يمكن قبوله مرة أخرى! أرسل رقم عملية جديد:");
                 } else {
                     $pmName  = $state['temp']['pm_name'] ?? 'شحن';
                     $pmBonus = $state['temp']['pm_bonus'] ?? null;
@@ -1330,25 +1477,26 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                             }
                             $net = $amt + ($amt * ($bonusPct / 100));
                             $txId = $db['next_tx_id']++;
-                            $db['deposit_refs'][] = $refKey;
+                            $db['deposit_refs'][] = "{$botId}_" . strtolower(trim($text));
                             $user['balance'] += $net;
                             $user['deposits_count'] = ($user['deposits_count'] ?? 0) + 1;
                             $db['transactions'][] = [
                                 'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
                                 'type' => 'deposit', 'method_name' => $pmName, 'amount' => $amt, 'net_amount' => $net,
-                                'bonus_pct' => $bonusPct, 'ref_number' => $text, 'status' => 'approved', 'auto' => 1, 'date' => date('Y-m-d H:i')
+                                'bonus_pct' => $bonusPct, 'ref_number' => trim($text), 'status' => 'approved', 'auto' => 1, 'date' => date('Y-m-d H:i')
                             ];
                             setState($db, $botId, $tgId, '');
                             saveDB($db);
-                            sendMsg($token, $chatId, "✅ تم التحقق وقبول الحوالة تلقائياً (#{$txId})!\n💵 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: <b>{$bonusPct}%</b>\n💰 المضاف لرصيدك: <b>" . number_format($net) . "</b>", getUserMainKeyboard($bot));
+                            $convNote = !empty($chk['raw_currency']) ? "\n💱 العملة الأصلية: <code>" . fmtSettingVal($chk['raw_amount']) . " " . htmlspecialchars($chk['raw_currency']) . "</code>" : "";
+                            sendMsg($token, $chatId, "✅ تم التحقق وقبول الحوالة تلقائياً (#{$txId})!{$convNote}\n💵 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: <b>{$bonusPct}%</b>\n💰 المضاف لرصيدك: <b>" . number_format($net) . "</b>", getUserMainKeyboard($bot));
                             $isUsdt = (stripos($pmName, 'usdt') !== false || stripos($text, '0x') === 0 || stripos($text, 'trc') !== false);
-                            sendGroupAlert($db, $bot, $isUsdt ? 'group_usdt' : 'group_shamcash', "✅ <b>إيداع تلقائي مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🎁 الصافي المضاف: <b>" . number_format($net) . "</b>\n🧾 الحوالة: <code>" . htmlspecialchars($text) . "</code>");
+                            sendGroupAlert($db, $bot, $isUsdt ? 'group_usdt' : 'group_shamcash', "✅ <b>إيداع تلقائي مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🎁 الصافي المضاف: <b>" . number_format($net) . "</b>\n🧾 رقم العملية: <code>" . htmlspecialchars($text) . "</code>");
                             exit('OK');
                         }
                     }
 
                     setState($db, $botId, $tgId, 'await_deposit_amt', [
-                        'ref' => $text,
+                        'ref' => trim($text),
                         'pm_name' => $pmName,
                         'pm_bonus' => $pmBonus
                     ]);
@@ -1362,6 +1510,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     sendMsg($token, $chatId, "❌ المبلغ أقل من الحد الأدنى للشحن (" . fmtSettingVal($minDep) . "). أرسل مبلغاً صحيحاً:");
                 } else {
                     $ref = $state['temp']['ref'];
+                    if (isDuplicateTxRef($db, $botId, $ref)) {
+                        setState($db, $botId, $tgId, '');
+                        sendMsg($token, $chatId, "❌ رقم العملية هذا مستخدم مسبقاً!", getUserMainKeyboard($bot));
+                        exit('OK');
+                    }
                     $pmName = $state['temp']['pm_name'] ?? 'شحن';
                     $isFirstDep = empty($user['deposits_count']);
                     if ($isFirstDep) {
@@ -1383,7 +1536,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     sendMsg($token, $chatId, "⏳ تم إرسال طلب الإيداع رقم <b>#{$txId}</b> للمراجعة (البونص المطبق: <b>{$bonusPct}%</b>).", getUserMainKeyboard($bot));
 
                     $kb = ['inline_keyboard' => [[['text' => '✅ قبول', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض', 'callback_data' => "reject_tx_{$txId}"]]]];
-                    $alertBody = "📥 <b>طلب إيداع #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🎁 البونص: {$bonusPct}%\n🧾 الحوالة: <code>{$ref}</code>";
+                    $alertBody = "📥 <b>طلب إيداع #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . number_format($amt) . "\n🎁 البونص: {$bonusPct}%\n🧾 رقم العملية: <code>{$ref}</code>";
                     $isUsdt = (stripos($pmName, 'usdt') !== false || stripos($ref, '0x') === 0 || stripos($ref, 'trc') !== false);
                     sendGroupAlert($db, $bot, $isUsdt ? 'group_usdt' : 'group_shamcash', $alertBody, $kb);
                 }
@@ -1402,11 +1555,13 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $amt = (float)$state['temp']['amt'];
                 $net = $amt - ($amt * ((float)($bot['withdraw_fee_pct'] ?? 0) / 100));
                 $txId = $db['next_tx_id']++;
+                $idemKey = generateUuidV4();
                 $user['balance'] -= $amt;
                 $user['last_bot_withdraw_ts'] = time();
                 $db['transactions'][] = [
                     'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-                    'type' => 'withdraw', 'amount' => $amt, 'net_amount' => $net, 'wallet' => $text, 'status' => 'pending', 'date' => date('Y-m-d H:i')
+                    'type' => 'withdraw', 'amount' => $amt, 'net_amount' => $net, 'wallet' => $text,
+                    'idempotency_key' => $idemKey, 'status' => 'pending', 'date' => date('Y-m-d H:i')
                 ];
                 setState($db, $botId, $tgId, '');
                 sendMsg($token, $chatId, "🧾 تم تسجيل طلب السحب <b>#{$txId}</b> بمبلغ صافي <b>" . number_format($net) . "</b>.", getUserMainKeyboard($bot));
@@ -1522,6 +1677,8 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
             if (isset($_POST['save_payments'])) {
                 $b['api_syria_key'] = trim($_POST['api_syria_key'] ?? '');
                 $b['api_syria_url'] = trim($_POST['api_syria_url'] ?? '');
+                $b['syriatel_pin'] = trim($_POST['syriatel_pin'] ?? '');
+                $b['shamcash_confirm_code'] = trim($_POST['shamcash_confirm_code'] ?? '');
                 $b['auto_approve_syria'] = !empty($_POST['auto_approve_syria']) ? 1 : 0;
                 $b['auto_payout_syria']  = !empty($_POST['auto_payout_syria']) ? 1 : 0;
                 if (!empty($_POST['pm_name'])) {
@@ -1792,7 +1949,7 @@ $botTab = $_GET['tab'] ?? 'overview';
                             <div><label>أقل عدد إحالات نشطة للأرباح</label><input name="min_active_refs" type="number" step="1" value="<?= htmlspecialchars((string)($b['min_active_refs'] ?? 3)) ?>"></div>
                             <div><label>توزيع الإحالات كل (يوم)</label><input name="ref_payout_days" type="number" step="1" value="<?= htmlspecialchars((string)($b['ref_payout_days'] ?? 10)) ?>"></div>
                             <div><label>سعر التحويل للموقع</label><input name="site_transfer_rate" type="number" step="0.01" value="<?= htmlspecialchars((string)($b['site_transfer_rate'] ?? 1)) ?>"></div>
-                            <div><label>سعر الدولار بالسوري (للتحقق التلقائي)</label><input name="usd_rate" type="number" step="0.01" value="<?= htmlspecialchars((string)($b['usd_rate'] ?? 150)) ?>"></div>
+                            <div><label>سعر الدولار بالسوري (للتحقق والتصريف)</label><input name="usd_rate" type="number" step="0.01" value="<?= htmlspecialchars((string)($b['usd_rate'] ?? 150)) ?>"></div>
                             <div><label>نسبة الكاش باك اليومي %</label><input name="cashback_pct" type="number" step="0.1" value="<?= htmlspecialchars((string)($b['cashback_pct'] ?? 5)) ?>"></div>
                             <div><label>رابط الموقع (زر الدخول)</label><input name="site_url" value="<?= htmlspecialchars($b['site_url']) ?>"></div>
                             <div><label>اسم زر المبرمج</label><input name="dev_btn_name" value="<?= htmlspecialchars($b['dev_btn_name']) ?>"></div>
@@ -1807,15 +1964,17 @@ $botTab = $_GET['tab'] ?? 'overview';
 
             <?php elseif ($botTab === 'payments'): ?>
                 <div class="card">
-                    <h3>💳 حسابات الإيداع والسحب (API SYRIA — شام كاش / سيريتيل كاش)</h3>
+                    <h3>💳 حسابات الإيداع والسحب (API SYRIA — شام كاش / سيريتيل كاش / USDT)</h3>
                     <form method="POST">
                         <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
                         <div class="grid2">
-                            <div><label>مفتاح API SYRIA</label><input name="api_syria_key" value="<?= htmlspecialchars($b['api_syria_key']) ?>" placeholder="ca97eee..."></div>
-                            <div><label>رابط API SYRIA (اختياري)</label><input name="api_syria_url" value="<?= htmlspecialchars($b['api_syria_url'] ?? '') ?>" placeholder="<?= htmlspecialchars(API_SYRIA_BASE_URL) ?>"></div>
+                            <div><label>مفتاح API SYRIA</label><input name="api_syria_key" value="<?= htmlspecialchars($b['api_syria_key']) ?>" placeholder="X-Api-Key"></div>
+                            <div><label>رابط الأساس (اختياري)</label><input name="api_syria_url" value="<?= htmlspecialchars($b['api_syria_url'] ?? '') ?>" placeholder="<?= htmlspecialchars(APISYRIA_BASE_URL) ?>"></div>
+                            <div><label>رمز PIN لسيريتيل كاش (للتصريف الصادر)</label><input name="syriatel_pin" type="text" value="<?= htmlspecialchars($b['syriatel_pin'] ?? '') ?>" placeholder="0000"></div>
+                            <div><label>رمز تأكيد شام كاش (إن وُجد)</label><input name="shamcash_confirm_code" type="text" value="<?= htmlspecialchars($b['shamcash_confirm_code'] ?? '') ?>" placeholder="اختياري"></div>
                         </div>
-                        <label class="chk-row"><input type="checkbox" name="auto_approve_syria" value="1" <?= !empty($b['auto_approve_syria']) ? 'checked' : '' ?>> قبول حوالات شام كاش وسيريتيل كاش تلقائياً عند تطابقها عبر API SYRIA</label>
-                        <label class="chk-row"><input type="checkbox" name="auto_payout_syria" value="1" <?= !empty($b['auto_payout_syria']) ? 'checked' : '' ?>> التصريف التلقائي للسحب عبر API SYRIA عند قبول الطلب</label>
+                        <label class="chk-row"><input type="checkbox" name="auto_approve_syria" value="1" <?= !empty($b['auto_approve_syria']) ? 'checked' : '' ?>> التحقق والقبول التلقائي للعمليات الواردة عبر API SYRIA</label>
+                        <label class="chk-row"><input type="checkbox" name="auto_payout_syria" value="1" <?= !empty($b['auto_payout_syria']) ? 'checked' : '' ?>> التصريف والتحويل التلقائي للسحب عبر API SYRIA (مع منع التكرار)</label>
 
                         <hr style="border-color:var(--border); margin:15px 0;">
                         <h4>إضافة حساب إيداع أو سحب جديد</h4>
@@ -2029,7 +2188,7 @@ $botTab = $_GET['tab'] ?? 'overview';
                     </div>
                     <div style="font-size:13px; color:var(--muted); line-height:1.8;">
                         🔑 توكن تلغرام: <code><?= substr($b['token'], 0, 22) ?>...</code><br>
-                        💳 API شام كاش: <code><?= $b['api_syria_key'] ?: 'غير مربوط' ?></code><br>
+                        💳 مفتاح API SYRIA: <code><?= $b['api_syria_key'] ?: 'غير مربوط' ?></code><br>
                         🎰 حساب الكاشيرة: <code><?= $b['cashier_user'] ?: 'غير مربوط' ?></code>
                     </div>
                 </div>
