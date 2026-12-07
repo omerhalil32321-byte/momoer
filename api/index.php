@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: جميع الميزات السابقة + استجابة فورية للأزرار + TiDB Cloud + جسر Python (curl_cffi + move_verified)
+ * النسخة الكاملة: كافة إعدادات الأدمن من الفيديو + استجابة فورية للأزرار + TiDB Cloud + جسر Python (curl_cffi + move_verified)
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -107,12 +107,10 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'shamcash_confirm_code' => '',
         'auto_approve_syria' => 1,
         'auto_payout_syria' => 0,
-
         'notify_user_decisions' => 1,
         'require_receipt_photo' => 0,
         'auto_ref_payout' => 1,
         'daily_report_enabled' => 1,
-
         'loss_calc_mode' => 'site_ops',
         'syp_cashback_enabled' => 0,
         'syp_cashback_pct' => 5,
@@ -122,23 +120,18 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'dev_btn_enabled' => 1,
         'dev_btn_name' => 'مبرمج بوتات',
         'dev_contact' => '',
-
         'wheel_enabled' => 1,
         'wheel_min_deposit' => 1000,
         'wheel_daily_limit' => 1,
         'wheel_slots' => getDefaultWheelSlots(),
-
         'custom_buttons' => [],
-
         'force_channel' => '',
         'force_channel_url' => '',
         'force_channel_check' => 0,
-
         'site_url' => 'https://www.ichancy300.com',
         'site_url_2' => '',
         'support_username' => '',
         'player_email_domain' => 'player.local',
-
         'min_deposit' => 0,
         'min_withdraw' => 200,
         'min_site_deposit' => 200,
@@ -159,14 +152,12 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'cashback_pct' => 5,
         'debt_weekly_loss_min' => 3000,
         'max_debt' => 10000,
-
         'welcome_msg' => "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك",
         'offers_text' => '',
+        'referrals_text' => '',
         'terms_text' => '',
         'maintenance_msg' => 'البوت متوقف حالياً للصيانة، حاول لاحقاً 🙏',
-
         'user_buttons' => getDefaultUserButtonsConfig(),
-
         'group_new_users' => '',
         'group_new_accounts' => '',
         'group_shamcash' => '',
@@ -368,7 +359,7 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT => 5
+        CURLOPT_TIMEOUT => 4
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -415,7 +406,7 @@ function sendMethodCardToUser($token, $chatId, $pm, $caption) {
                     'caption' => $caption,
                     'parse_mode' => 'HTML'
                 ],
-                CURLOPT_TIMEOUT => 8
+                CURLOPT_TIMEOUT => 7
             ]);
             curl_exec($chP);
             curl_close($chP);
@@ -970,21 +961,17 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         return;
     }
 
-    // 1) خصم من رصيد البوت أول شي بخطوة وحدة
     $user['balance'] = round($curBal - $botAmt, 2);
     saveDB($db);
 
-    // 2) رسالة جاري + قراءة رصيد الكاشيرة قبل العملية
     sendMsg($token, $chatId, "⏳ جاري شحن حسابك...");
     $beforeCashier = siteReadAgentWallet($bot, $db);
 
-    // 3) حساب المبلغ على الموقع
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($rate <= 0) $rate = 1;
     $siteAmt = round($botAmt * $rate, 2);
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
 
-    // 4) الشحن مع التحقق
     $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع');
     if (!empty($moveRes['ok'])) {
         $db['transactions'][] = [
@@ -1278,6 +1265,7 @@ function getBulkMenuKeyboard($step = 'menu', $actionKey = '') {
         return ['inline_keyboard' => [[['text' => '🚨 تأكيد نهائي (2/2) — نفّذ الآن', 'callback_data' => "abulk_run_{$actionKey}"]], [['text' => '❌ إلغاء', 'callback_data' => 'a_bulk_menu']]]];
     }
     return ['inline_keyboard' => [
+        [['text' => 'أرصدة كل لاعبين الكاشيرة (حتى يلي مش عالبوت)', 'callback_data' => 'abulk_c1_cashier_all']],
         [['text' => '🌐 سحب كل أرصدة الموقع (حسابات البوت)', 'callback_data' => 'abulk_c1_site_out_all']],
         [['text' => '💰 سحب كل أرصدة البوت', 'callback_data' => 'abulk_c1_bot_bal_all']],
         [['text' => '🗑️ حذف كل حسابات الموقع', 'callback_data' => 'abulk_c1_clear_site_all']],
@@ -1286,8 +1274,62 @@ function getBulkMenuKeyboard($step = 'menu', $actionKey = '') {
     ]];
 }
 
+function getAdminTextsKeyboard($bot) {
+    $chMark = !empty($bot['force_channel_check']) ? '✓' : '✗';
+    return ['inline_keyboard' => [
+        [['text' => '✏️ رسالة الترحيب ✓', 'callback_data' => 'atxt_welcome_msg'], ['text' => '🔥 نص العروض ✓', 'callback_data' => 'atxt_offers_text']],
+        [['text' => '👥 نص صفحة الإحالات ✓', 'callback_data' => 'atxt_referrals_text'], ['text' => '📜 الشروط ✓', 'callback_data' => 'atxt_terms_text']],
+        [['text' => '🛠️ رسالة الصيانة ✓', 'callback_data' => 'atxt_maintenance_msg'], ['text' => '💬 معرف الدعم ✓', 'callback_data' => 'atxt_support_username']],
+        [['text' => '🌐 رابط الموقع ✓', 'callback_data' => 'atxt_site_url'], ['text' => '🌐 رابط موقع 2 ✓', 'callback_data' => 'atxt_site_url_2']],
+        [['text' => '✉️ دومين إيميل اللاعبين ✓', 'callback_data' => 'atxt_player_email_domain']],
+        [['text' => "📢 قناة الاشتراك الإجباري (@المعرف أو -100...) {$chMark}", 'callback_data' => 'atxt_force_channel']],
+        [['text' => '🔗 رابط القناة (زر الاشتراك) ✓', 'callback_data' => 'atxt_force_channel_url']],
+        [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
+    ]];
+}
+
+function getAdminSettingsKeyboard($bot) {
+    $activeMark = !empty($bot['is_active']) ? '✓' : '✗';
+    $recMark    = !empty($bot['require_receipt_photo']) ? '✓' : '✗';
+    $refMark    = !empty($bot['auto_ref_payout']) ? '✓' : '✗';
+    $repMark    = !empty($bot['daily_report_enabled']) ? '✓' : '✗';
+    return ['inline_keyboard' => [
+        [['text' => '🎁 البونص على كل شحنة: ' . fmtSettingVal($bot['deposit_bonus_pct'] ?? 15) . '% • وأول شحنة: ' . fmtSettingVal($bot['first_deposit_bonus_pct'] ?? 25) . '% بدلو', 'callback_data' => 'aset_f_deposit_bonus_pct']],
+        [['text' => '📥 أقل مبلغ شحن: ' . fmtSettingVal($bot['min_deposit'] ?? 0), 'callback_data' => 'aset_f_min_deposit'], ['text' => '📤 أقل مبلغ سحب: ' . fmtSettingVal($bot['min_withdraw'] ?? 200), 'callback_data' => 'aset_f_min_withdraw']],
+        [['text' => '⚡ أقل مبلغ شحن موقع: ' . fmtSettingVal($bot['min_site_deposit'] ?? 200), 'callback_data' => 'aset_f_min_site_deposit']],
+        [['text' => '💸 عمولة سحب الموقع % (0 = بدون): ' . fmtSettingVal($bot['site_withdraw_fee_pct'] ?? 0), 'callback_data' => 'aset_f_site_withdraw_fee_pct']],
+        [['text' => '⏳ دقائق الانتظار بين سحوبات الموقع: ' . fmtSettingVal($bot['site_withdraw_wait_min'] ?? 30), 'callback_data' => 'aset_f_site_withdraw_wait_min']],
+        [['text' => '💳 أقل خسارة أسبوعية لطلب الدين (0 = أي خسارة): ' . fmtSettingVal($bot['debt_weekly_loss_min'] ?? 3000), 'callback_data' => 'aset_f_debt_weekly_loss_min']],
+        [['text' => '⏳ الانتظار بين سحوبات البوت (60 × مرة كل ساعة، 0 = بدون): ' . fmtSettingVal($bot['bot_withdraw_interval_min'] ?? 0), 'callback_data' => 'aset_f_bot_withdraw_interval_min']],
+        [['text' => '⏱️ أقصى عمر لحوالة بالتحقق التلقائي بالدقائق (0 = بدون): ' . fmtSettingVal($bot['ref_check_age_min'] ?? 15), 'callback_data' => 'aset_f_ref_check_age_min']],
+        [['text' => '📤 عمولة السحب العامة %: ' . fmtSettingVal($bot['withdraw_fee_pct'] ?? 10), 'callback_data' => 'aset_f_withdraw_fee_pct'], ['text' => '🎁 عمولة الإهداء %: ' . fmtSettingVal($bot['transfer_fee_pct'] ?? 0), 'callback_data' => 'aset_f_transfer_fee_pct']],
+        [['text' => '🎁 بونص تسجيل مستخدم جديد (مبلغ ثابت): ' . fmtSettingVal($bot['signup_bonus_amt'] ?? 0), 'callback_data' => 'aset_f_signup_bonus_amt']],
+        [['text' => '🎁 بونص مرة واحدة % (على أول شحنة بس): ' . fmtSettingVal($bot['first_deposit_bonus_pct'] ?? 25), 'callback_data' => 'aset_f_first_deposit_bonus_pct']],
+        [['text' => '🎁 بونص دايم على كل شحنة % (0 = بدون بونص): ' . fmtSettingVal($bot['deposit_bonus_pct'] ?? 15), 'callback_data' => 'aset_f_deposit_bonus_pct']],
+        [['text' => '👥 عمولة الإحالة %: ' . fmtSettingVal($bot['ref_pct'] ?? 5), 'callback_data' => 'aset_f_ref_pct'], ['text' => '🎯 أقل عدد إحالات نشطة للأرباح: ' . (int)($bot['min_active_refs'] ?? 3), 'callback_data' => 'aset_f_min_active_refs']],
+        [['text' => '📅 توزيع الإحالات كل (يوم): ' . (int)($bot['ref_payout_days'] ?? 10), 'callback_data' => 'aset_f_ref_payout_days']],
+        [['text' => '🔄 سعر التحويل للموقع: ' . fmtSettingVal($bot['site_transfer_rate'] ?? 1), 'callback_data' => 'aset_f_site_transfer_rate']],
+        [['text' => '💵 سعر الدولار بالسوري (للتحقق التلقائي): ' . fmtSettingVal($bot['usd_rate'] ?? 150), 'callback_data' => 'aset_f_usd_rate']],
+        [['text' => "🟢 البوت شغال للمستخدمين {$activeMark}", 'callback_data' => 'atog_is_active']],
+        [['text' => "📷 صورة الإشعار إجبارية {$recMark}", 'callback_data' => 'atog_require_receipt_photo']],
+        [['text' => "🔄 توزيع الإحالات تلقائي {$refMark}", 'callback_data' => 'atog_auto_ref_payout']],
+        [['text' => "📊 التقرير اليومي {$repMark}", 'callback_data' => 'atog_daily_report_enabled']],
+        [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
+    ]];
+}
+
 function executeBulkAction(&$db, &$bot, $actionKey) {
     $botId = $bot['id'];
+    if ($actionKey === 'cashier_all') {
+        $c = 0; $txt = "📋 <b>أرصدة لاعبين الكاشيرة</b>\n\n";
+        foreach ($db['users'] as $u) {
+            if (($u['bot_id'] ?? 0) == $botId && !empty($u['site_username'])) {
+                $c++;
+                $txt .= "{$c}. <code>" . htmlspecialchars($u['site_username']) . "</code> (ID: <code>{$u['tg_id']}</code>)\n";
+            }
+        }
+        return $c > 0 ? $txt : "ℹ️ لا يوجد لاعبين مسجلين حالياً.";
+    }
     if ($actionKey === 'site_out_all') {
         $moved = 0; $totalMoved = 0;
         $beforeBal = siteReadAgentWallet($bot, $db);
@@ -1485,6 +1527,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
         $cbId = $cb['id'] ?? '';
+        // رد فوري لتلغرام لتكون الاستجابة أقل من ربع ثانية
         ackCb($token, $cbId);
 
         $data = $cb['data'] ?? '';
@@ -1742,7 +1785,8 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             if ($dbDirty) saveDB($db);
             $refCount = count(array_filter($db['users'], fn($u) => $u['bot_id'] == $botId && $u['referred_by'] == $tgId));
             $bUser = $bot['username'] ?: 'bot';
-            editMsg($token, $chatId, $msgId, "👥 <b>نظام الإحالات</b>\n\nعدد إحالاتك: <b>{$refCount}</b>\nالحد الأدنى للاستحقاق: <b>{$bot['min_active_refs']}</b> إحالات نشطة\nعمولة الإحالة: <b>{$bot['ref_pct']}%</b>\n\nرابط الإحالة الخاص بك:\n<code>https://t.me/{$bUser}?start={$tgId}</code>", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
+            $refBody = !empty($bot['referrals_text']) ? ($bot['referrals_text'] . "\n\n") : "";
+            editMsg($token, $chatId, $msgId, "👥 <b>نظام الإحالات</b>\n\n{$refBody}عدد إحالاتك: <b>{$refCount}</b>\nالحد الأدنى للاستحقاق: <b>{$bot['min_active_refs']}</b> إحالات نشطة\nعمولة الإحالة: <b>{$bot['ref_pct']}%</b>\n\nرابط الإحالة الخاص بك:\n<code>https://t.me/{$bUser}?start={$tgId}</code>", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_terms') {
             if ($dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, "📋 <b>الشروط والأحكام</b>\n\n" . ($bot['terms_text'] ?: "يرجى الالتزام بقواعد الاستخدام وعدم إنشاء حسابات متعددة."), ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
@@ -1792,16 +1836,13 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 }
             } elseif ($data === 'a_refs') {
                 $totalRefs = count(array_filter($db['users'], fn($u) => ($u['bot_id'] ?? 0) == $botId && !empty($u['referred_by'])));
-                editMsg($token, $chatId, $msgId, "💰 <b>أرباح الإحالات</b>\n\n👥 عدد المحالين: <b>{$totalRefs}</b>\n📊 نسبة العمولة: <b>" . fmtSettingVal($bot['ref_pct'] ?? 5) . "%</b>", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
+                editMsg($token, $chatId, $msgId, "💰 <b>أرباح الإحالات</b>\n\n👥 عدد المحالين: <b>{$totalRefs}</b>\n📊 نسبة العمولة: <b>" . fmtSettingVal($bot['ref_pct'] ?? 5) . "%</b>\n🎯 أقل إحالات نشطة: <b>" . (int)($bot['min_active_refs'] ?? 3) . "</b>\n📅 دورة التوزيع: كل <b>" . (int)($bot['ref_payout_days'] ?? 10) . "</b> يوم", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             } elseif ($data === 'a_texts') {
-                editMsg($token, $chatId, $msgId, "📝 <b>النصوص والروابط</b>", ['inline_keyboard' => [
-                    [['text' => '✏️ رسالة الترحيب', 'callback_data' => 'atxt_welcome_msg'], ['text' => '🔥 نص العروض', 'callback_data' => 'atxt_offers_text']],
-                    [['text' => '📋 نص الشروط', 'callback_data' => 'atxt_terms_text'], ['text' => '🛠️ رسالة الصيانة', 'callback_data' => 'atxt_maintenance_msg']],
-                    [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
-                ]]);
-            } elseif (preg_match('/^atxt_(welcome_msg|offers_text|terms_text|maintenance_msg)$/', $data, $m)) {
-                setState($db, $botId, $tgId, 'await_admin_edit_txt', ['field' => $m[1]]);
-                sendMsg($token, $chatId, "✏️ أرسل النص الجديد الآن:");
+                editMsg($token, $chatId, $msgId, "📝 <b>النصوص والروابط</b>\nاضغط لتعديل:", getAdminTextsKeyboard($bot));
+            } elseif (preg_match('/^atxt_([a-z0-9_]+)$/', $data, $m)) {
+                $fName = $m[1];
+                setState($db, $botId, $tgId, 'await_admin_edit_txt', ['field' => $fName]);
+                sendMsg($token, $chatId, "✏️ أرسل القيمة الجديدة لـ <code>{$fName}</code> الآن:\n\nالقيمة الحالية:\n" . htmlspecialchars((string)($bot[$fName] ?? '')));
             } elseif ($data === 'a_btn_names') {
                 $kbN = ['inline_keyboard' => []];
                 foreach ($bot['user_buttons'] as $uIdx => $ubItem) $kbN['inline_keyboard'][] = [['text' => "✏️ " . ($ubItem['label'] ?? 'زر'), 'callback_data' => "abtn_rename_{$uIdx}"]];
@@ -1812,18 +1853,51 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 setState($db, $botId, $tgId, 'await_admin_rename_btn', ['idx' => $bIdx]);
                 sendMsg($token, $chatId, "✏️ أرسل الاسم الجديد للزر (<b>" . htmlspecialchars($bot['user_buttons'][$bIdx]['label'] ?? '') . "</b>):");
             } elseif ($data === 'a_settings') {
-                editMsg($token, $chatId, $msgId, "⚙️ <b>الإعدادات والعمولات</b>", ['inline_keyboard' => [
-                    [['text' => '📥 حد الشحن: ' . fmtSettingVal($bot['min_deposit'] ?? 0), 'callback_data' => 'aset_f_min_deposit'], ['text' => '📤 حد السحب: ' . fmtSettingVal($bot['min_withdraw'] ?? 200), 'callback_data' => 'aset_f_min_withdraw']],
-                    [['text' => '🎁 بونص الشحن %: ' . fmtSettingVal($bot['deposit_bonus_pct'] ?? 15), 'callback_data' => 'aset_f_deposit_bonus_pct'], ['text' => '💸 عمولة السحب %: ' . fmtSettingVal($bot['withdraw_fee_pct'] ?? 10), 'callback_data' => 'aset_f_withdraw_fee_pct']],
-                    [['text' => '💵 سعر الدولار: ' . fmtSettingVal($bot['usd_rate'] ?? 150), 'callback_data' => 'aset_f_usd_rate'], ['text' => '👥 عمولة الإحالة %: ' . fmtSettingVal($bot['ref_pct'] ?? 5), 'callback_data' => 'aset_f_ref_pct']],
-                    [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
-                ]]);
+                editMsg($token, $chatId, $msgId, "⚙️ <b>الإعدادات والعمولات</b>\nاضغط على أي إعداد لتعديله:", getAdminSettingsKeyboard($bot));
             } elseif (preg_match('/^aset_f_([a-z0-9_]+)$/', $data, $m)) {
                 setState($db, $botId, $tgId, 'await_admin_set_num', ['field' => $m[1]]);
                 sendMsg($token, $chatId, "✏️ أرسل الرقم الجديد الآن:");
+            } elseif (preg_match('/^atog_(is_active|require_receipt_photo|auto_ref_payout|daily_report_enabled)$/', $data, $m)) {
+                $fName = $m[1];
+                $bot[$fName] = empty($bot[$fName]) ? 1 : 0;
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "⚙️ <b>الإعدادات والعمولات</b>\nاضغط على أي إعداد لتعديله:", getAdminSettingsKeyboard($bot));
             } elseif ($data === 'a_check_user') {
                 setState($db, $botId, $tgId, 'await_admin_check_user');
                 sendMsg($token, $chatId, "👤 أرسل آيدي المستخدم (Telegram ID) لفحص حسابه:");
+            } elseif ($data === 'a_deposit_methods') {
+                $txt = "💳 <b>حسابات الإيداع</b>\nاختر طريقة لتعديلها:\n\n";
+                $kbD = [];
+                foreach ($bot['payment_methods'] as $idx => $pm) {
+                    if (($pm['type'] ?? 'both') === 'withdraw') continue;
+                    $st = !empty($pm['active']) ? '🟢' : '🔴';
+                    $txt .= "{$st} <b>" . htmlspecialchars($pm['name']) . "</b> • <code>" . htmlspecialchars($pm['address'] ?? '-') . "</code>\n";
+                    $kbD[] = [['text' => "{$st} " . $pm['name'], 'callback_data' => "apm_tog_{$idx}"]];
+                }
+                $kbD[] = [['text' => '➕ إضافة حساب إيداع', 'callback_data' => 'a_add_pm_deposit'], ['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']];
+                editMsg($token, $chatId, $msgId, $txt, ['inline_keyboard' => $kbD]);
+            } elseif ($data === 'a_withdraw_methods') {
+                $txt = "📤 <b>طرق السحب</b>\nاختر طريقة لتعديلها:\n\n";
+                $kbW = [];
+                foreach ($bot['payment_methods'] as $idx => $pm) {
+                    if (($pm['type'] ?? 'both') === 'deposit') continue;
+                    $st = !empty($pm['active']) ? '🟢' : '🔴';
+                    $txt .= "{$st} <b>" . htmlspecialchars($pm['name']) . "</b> • <code>" . htmlspecialchars($pm['address'] ?? '-') . "</code>\n";
+                    $kbW[] = [['text' => "{$st} " . $pm['name'], 'callback_data' => "apm_tog_{$idx}"]];
+                }
+                $kbW[] = [['text' => '➕ إضافة طريقة سحب', 'callback_data' => 'a_add_pm_withdraw'], ['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']];
+                editMsg($token, $chatId, $msgId, $txt, ['inline_keyboard' => $kbW]);
+            } elseif (preg_match('/^apm_tog_(\d+)$/', $data, $m)) {
+                $idx = (int)$m[1];
+                if (isset($bot['payment_methods'][$idx])) {
+                    $bot['payment_methods'][$idx]['active'] = empty($bot['payment_methods'][$idx]['active']) ? 1 : 0;
+                    saveDB($db);
+                }
+                editMsg($token, $chatId, $msgId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>", getAdminMainKeyboard($bot));
+            } elseif ($data === 'a_add_pm_deposit' || $data === 'a_add_pm_withdraw') {
+                $pmType = ($data === 'a_add_pm_deposit') ? 'deposit' : 'withdraw';
+                setState($db, $botId, $tgId, 'await_admin_pm_name', ['type' => $pmType]);
+                sendMsg($token, $chatId, "✏️ أرسل اسم الطريقة (مثال: شام كاش سوري أو سيريتيل كاش):");
             } elseif ($data === 'a_gifts') {
                 setState($db, $botId, $tgId, 'await_admin_new_gift');
                 sendMsg($token, $chatId, "🎁 أرسل بيانات الكود بالصيغة:\n<code>الكود المبلغ عدد_الاستخدامات</code>");
@@ -1891,8 +1965,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if ($daysNum <= 0) sendMsg($token, $chatId, "❌ أرسل عدد أيام صحيح أكبر من 0:");
                 else { setState($db, $botId, $tgId, ''); sendMsg($token, $chatId, buildMoneyReportText($db, $bot, 'custom_days', $daysNum), getMoneyStatsKeyboard('custom_days', $daysNum)); }
             } elseif ($state['step'] === 'await_admin_edit_txt' && $isAdmin($tgId)) {
-                $bot[$state['temp']['field']] = $text; setState($db, $botId, $tgId, ''); saveDB($db);
-                sendMsg($token, $chatId, "✅ تم تحديث النص بنجاح.", getAdminMainKeyboard($bot));
+                $fName = $state['temp']['field'];
+                $bot[$fName] = $text;
+                if ($fName === 'force_channel' && trim($text) !== '') $bot['force_channel_check'] = 1;
+                setState($db, $botId, $tgId, ''); saveDB($db);
+                sendMsg($token, $chatId, "✅ تم تحديث النص بنجاح.", getAdminTextsKeyboard($bot));
             } elseif ($state['step'] === 'await_admin_rename_btn' && $isAdmin($tgId)) {
                 $bIdx = (int)$state['temp']['idx'];
                 if (isset($bot['user_buttons'][$bIdx])) { $bot['user_buttons'][$bIdx]['label'] = $text; saveDB($db); }
@@ -1900,7 +1977,20 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 sendMsg($token, $chatId, "✅ تم تغيير اسم الزر إلى: <b>" . htmlspecialchars($text) . "</b>", getAdminMainKeyboard($bot));
             } elseif ($state['step'] === 'await_admin_set_num' && $isAdmin($tgId)) {
                 if (!is_numeric($text)) sendMsg($token, $chatId, "❌ أرسل رقماً صحيحاً:");
-                else { $bot[$state['temp']['field']] = (float)$text; setState($db, $botId, $tgId, ''); saveDB($db); sendMsg($token, $chatId, "✅ تم تحديث القيمة.", getAdminMainKeyboard($bot)); }
+                else { $bot[$state['temp']['field']] = (float)$text; setState($db, $botId, $tgId, ''); saveDB($db); sendMsg($token, $chatId, "✅ تم تحديث القيمة.", getAdminSettingsKeyboard($bot)); }
+            } elseif ($state['step'] === 'await_admin_pm_name' && $isAdmin($tgId)) {
+                setState($db, $botId, $tgId, 'await_admin_pm_addr', ['type' => $state['temp']['type'], 'name' => $text]);
+                sendMsg($token, $chatId, "📥 أرسل رقم / عنوان الاستلام للزبون:");
+            } elseif ($state['step'] === 'await_admin_pm_addr' && $isAdmin($tgId)) {
+                $pmType = $state['temp']['type']; $pmName = $state['temp']['name'];
+                $bot['payment_methods'][] = [
+                    'name' => $pmName, 'address' => $text, 'type' => $pmType,
+                    'rate_pct' => null, 'min_amt' => 0, 'auto_verify' => 0,
+                    'verify_mode' => 'manual', 'api_wallet' => $text,
+                    'qr_image' => buildQrImageUrl($text), 'instructions' => 'ادخل رقم العملية فقط.', 'active' => 1
+                ];
+                setState($db, $botId, $tgId, ''); saveDB($db);
+                sendMsg($token, $chatId, "✅ تم إضافة الطريقة <b>" . htmlspecialchars($pmName) . "</b>.", getAdminMainKeyboard($bot));
             } elseif ($state['step'] === 'await_admin_new_gift' && $isAdmin($tgId)) {
                 $parts = preg_split('/\s+/', $text);
                 if (count($parts) >= 2 && is_numeric($parts[1])) {
@@ -2140,6 +2230,7 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['debt_weekly_loss_min'] = (float)($_POST['debt_weekly_loss_min'] ?? 3000);
                 $b['welcome_msg'] = trim($_POST['welcome_msg'] ?? '');
                 $b['offers_text'] = trim($_POST['offers_text'] ?? '');
+                $b['referrals_text'] = trim($_POST['referrals_text'] ?? '');
                 $b['terms_text'] = trim($_POST['terms_text'] ?? '');
                 $b['maintenance_msg'] = trim($_POST['maintenance_msg'] ?? '');
 
@@ -2518,6 +2609,7 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                         <h3 style="margin-top:0;">📝 النصوص</h3>
                         <label>رسالة الترحيب</label><textarea name="welcome_msg" rows="3"><?= htmlspecialchars($b['welcome_msg'] ?? '') ?></textarea>
                         <label>نص العروض</label><textarea name="offers_text" rows="2"><?= htmlspecialchars($b['offers_text'] ?? '') ?></textarea>
+                        <label>نص صفحة الإحالات</label><textarea name="referrals_text" rows="2"><?= htmlspecialchars($b['referrals_text'] ?? '') ?></textarea>
                         <label>الشروط</label><textarea name="terms_text" rows="2"><?= htmlspecialchars($b['terms_text'] ?? '') ?></textarea>
                         <label>رسالة الصيانة</label><textarea name="maintenance_msg" rows="2"><?= htmlspecialchars($b['maintenance_msg'] ?? '') ?></textarea>
                     </div>
