@@ -1,6 +1,8 @@
 from http.server import BaseHTTPRequestHandler
 import json
 import time
+import urllib.parse
+import urllib.request
 import cloudscraper
 from curl_cffi import requests as cffi_requests
 
@@ -15,18 +17,22 @@ class handler(BaseHTTPRequestHandler):
             raw_body = self.rfile.read(length).decode('utf-8') if length > 0 else '{}'
             body = json.loads(raw_body)
         except Exception as e:
-            self._send_json({"ok": False, "error": f"خطأ في قراءة الطلب: {str(e)}"})
+            self._send_json({"ok": False, "network_lost": False, "error": f"خطأ في قراءة الطلب: {str(e)}"})
             return
 
         base_url = str(body.get('cashier_url') or 'https://agents.ichancy200.com').strip().rstrip('/')
+        if not base_url.startswith("http"):
+            base_url = "https://" + base_url
         username = str(body.get('cashier_user') or '').strip()
         password = str(body.get('cashier_pass') or '').strip()
         endpoint = str(body.get('endpoint') or '').strip().lstrip('/')
         payload = body.get('payload') if isinstance(body.get('payload'), dict) else {}
         proxy = str(body.get('proxy_url') or '').strip()
+        bot_token = str(body.get('bot_token') or '').strip()
+        alert_chat_id = str(body.get('alert_chat_id') or '').strip()
 
         if not username or not password:
-            self._send_json({"ok": False, "error": "اسم المستخدم أو كلمة سر الكاشيرة فارغة"})
+            self._send_json({"ok": False, "network_lost": False, "error": "اسم المستخدم أو كلمة سر الكاشيرة فارغة"})
             return
 
         login_url = f"{base_url}/global/api/User/signIn"
@@ -38,6 +44,7 @@ class handler(BaseHTTPRequestHandler):
             "Content-Type": "application/json",
             "Origin": base_url,
             "Referer": f"{base_url}/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache"
@@ -45,6 +52,20 @@ class handler(BaseHTTPRequestHandler):
 
         cache_key = f"{base_url}|{username}|{proxy}"
         proxies = {"http": proxy, "https": proxy} if proxy else None
+
+        def notify_cashier_state(msg_txt):
+            if bot_token and alert_chat_id:
+                try:
+                    tg_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+                    data_enc = urllib.parse.urlencode({
+                        "chat_id": alert_chat_id,
+                        "text": msg_txt,
+                        "parse_mode": "HTML"
+                    }).encode("utf-8")
+                    req_obj = urllib.request.Request(tg_url, data=data_enc, method="POST")
+                    urllib.request.urlopen(req_obj, timeout=6)
+                except Exception:
+                    pass
 
         def extract_token(resp_obj):
             if not resp_obj or not resp_obj.text:
@@ -54,6 +75,7 @@ class handler(BaseHTTPRequestHandler):
                 if isinstance(j, dict):
                     return str(
                         (j.get("result") or {}).get("token")
+                        or (j.get("data") or {}).get("token")
                         or j.get("token")
                         or ""
                     ).strip()
@@ -85,19 +107,19 @@ class handler(BaseHTTPRequestHandler):
                     return str(data["error"])
             return fallback or f"HTTP {status_code}"
 
-        def build_cffi_session(imp="chrome124"):
-            sess = cffi_requests.Session(impersonate=imp)
+        def open_fresh_session():
+            sess = cffi_requests.Session(impersonate="chrome124")
             try:
                 sess.get(f"{base_url}/", headers=headers_base, proxies=proxies, timeout=10)
             except Exception:
                 pass
             r_login = sess.post(login_url, json=login_data, headers=headers_base, proxies=proxies, timeout=14)
             if r_login.status_code != 200:
-                return None, "", f"فشل تسجيل الدخول (HTTP {r_login.status_code})"
+                return None, "", f"فشل تسجيل الدخول للكاشيرة (HTTP {r_login.status_code})"
             tok = extract_token(r_login)
             return sess, tok, ""
 
-        def do_cffi_call(sess, tok, ep_name, pl_dict, retry_relogin=True):
+        def exec_with_session(sess, tok, ep_name, pl_dict, allow_relogin=True):
             req_url = f"{base_url}/global/api/{ep_name.lstrip('/')}"
             req_headers = dict(headers_base)
             if tok:
@@ -105,11 +127,11 @@ class handler(BaseHTTPRequestHandler):
 
             try:
                 r_req = sess.post(req_url, json=pl_dict, headers=req_headers, proxies=proxies, timeout=14)
-                if r_req.status_code in (401, 403) and retry_relogin:
-                    new_sess, new_tok, l_err = build_cffi_session("chrome124")
+                if r_req.status_code in (401, 403) and allow_relogin:
+                    new_sess, new_tok, l_err = open_fresh_session()
                     if new_sess:
-                        SESSION_CACHE[cache_key] = {"sess": new_sess, "token": new_tok}
-                        return do_cffi_call(new_sess, new_tok, ep_name, pl_dict, retry_relogin=False)
+                        SESSION_CACHE[cache_key] = {"sess": new_sess, "token": new_tok, "down_notified": False}
+                        return exec_with_session(new_sess, new_tok, ep_name, pl_dict, allow_relogin=False)
                 try:
                     data = r_req.json() if r_req.text else {}
                 except Exception:
@@ -123,17 +145,17 @@ class handler(BaseHTTPRequestHandler):
                     }
                 return {"ok": True, "network_lost": False, "data": data, "status_code": r_req.status_code}
             except Exception as ex:
-                return {"ok": False, "network_lost": True, "error": str(ex)[:120]}
+                return {"ok": False, "network_lost": True, "error": str(ex)[:140]}
 
-        # استخدام الجلسة المفتوحة أو إنشاء واحدة جديدة
         cached = SESSION_CACHE.get(cache_key)
         sess = cached.get("sess") if isinstance(cached, dict) else None
         tok = cached.get("token", "") if isinstance(cached, dict) else ""
+        was_down = bool(cached.get("down_notified")) if isinstance(cached, dict) else False
 
         if sess is None:
-            sess, tok, login_err = build_cffi_session("chrome124")
+            sess, tok, login_err = open_fresh_session()
             if sess is None:
-                # تجربة cloudscraper كبديل في حال تعذر curl_cffi
+                # محاولة احتياطية عبر cloudscraper
                 try:
                     scraper = cloudscraper.create_scraper(
                         browser={"browser": "chrome", "platform": "windows", "desktop": True}
@@ -151,12 +173,11 @@ class handler(BaseHTTPRequestHandler):
                         r_q = scraper.post(target_url, json=payload, headers=h_sc, proxies=proxies, timeout=14)
                         d_q = r_q.json() if r_q.text else {}
                         if not is_response_error(r_q.status_code, d_q):
-                            elapsed_ms = int((time.time() - t0) * 1000)
                             self._send_json({
                                 "ok": True,
+                                "network_lost": False,
                                 "data": d_q,
-                                "method": "cloudscraper",
-                                "elapsed_ms": elapsed_ms
+                                "elapsed_ms": int((time.time() - t0) * 1000)
                             })
                             return
                         self._send_json({
@@ -169,6 +190,10 @@ class handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+                if not was_down:
+                    SESSION_CACHE[cache_key] = {"sess": None, "token": "", "down_notified": True}
+                    notify_cashier_state(f"⚠️ <b>انقطاع الاتصال بالكاشيرة</b>\nالسبب: <code>{login_err}</code>")
+
                 self._send_json({
                     "ok": False,
                     "network_lost": False,
@@ -176,35 +201,44 @@ class handler(BaseHTTPRequestHandler):
                     "elapsed_ms": int((time.time() - t0) * 1000)
                 })
                 return
-            SESSION_CACHE[cache_key] = {"sess": sess, "token": tok}
 
-        call_res = do_cffi_call(sess, tok, endpoint, payload, retry_relogin=True)
-        elapsed_ms = int((time.time() - t0) * 1000)
-        call_res["method"] = "curl_cffi:chrome124"
-        call_res["elapsed_ms"] = elapsed_ms
+            SESSION_CACHE[cache_key] = {"sess": sess, "token": tok, "down_notified": False}
+            if was_down:
+                notify_cashier_state("✅ <b>عادت الكاشيرة للاتصال بنجاح</b>")
 
-        # في حال انقطع الاتصال أثناء عملية شحن/سحب، نقرأ رصيد اللاعب 3 مرات (1.5ث، 3ث، 5ث) دون إعادة إرسال العملية
-        if not call_res.get("ok") and call_res.get("network_lost") and endpoint in ("Player/depositToPlayer", "Player/withdrawFromPlayer"):
-            player_id = payload.get("playerId")
-            poll_balances = []
-            for delay_sec in (1.5, 3.0, 5.0):
-                time.sleep(delay_sec)
-                chk = do_cffi_call(sess, tok, "Player/getPlayerBalanceById", {"playerId": player_id}, retry_relogin=True)
-                if chk.get("ok") and isinstance(chk.get("data"), dict):
-                    d_chk = chk["data"]
-                    bal_val = (
-                        (d_chk.get("result") or {}).get("balance")
-                        if isinstance(d_chk.get("result"), dict)
-                        else d_chk.get("balance")
-                    )
-                    try:
-                        if bal_val is not None:
-                            poll_balances.append(float(bal_val))
-                    except Exception:
-                        pass
-            call_res["poll_balances"] = poll_balances
+        result = exec_with_session(sess, tok, endpoint, payload, allow_relogin=True)
 
-        self._send_json(call_res)
+        if not result.get("ok") and result.get("network_lost"):
+            if not was_down:
+                SESSION_CACHE[cache_key]["down_notified"] = True
+                notify_cashier_state("⚠️ <b>انقطاع الاتصال بالكاشيرة أثناء تنفيذ طلب</b>")
+
+            # عدم إعادة إرسال العملية أبداً؛ قراءة رصيد اللاعب 3 مرات (1.5ث، 3ث، 5ث)
+            if endpoint in ("Player/depositToPlayer", "Player/withdrawFromPlayer"):
+                player_id = payload.get("playerId")
+                poll_balances = []
+                for wait_sec in (1.5, 3.0, 5.0):
+                    time.sleep(wait_sec)
+                    chk = exec_with_session(sess, tok, "Player/getPlayerBalanceById", {"playerId": player_id}, allow_relogin=True)
+                    if chk.get("ok") and isinstance(chk.get("data"), dict):
+                        d_chk = chk["data"]
+                        res_obj = d_chk.get("result") if isinstance(d_chk.get("result"), dict) else d_chk
+                        bal_raw = res_obj.get("balance") if isinstance(res_obj, dict) else None
+                        if bal_raw is None:
+                            bal_raw = res_obj.get("availableBalance") if isinstance(res_obj, dict) else None
+                        try:
+                            if bal_raw is not None:
+                                poll_balances.append(float(bal_raw))
+                        except Exception:
+                            pass
+                result["poll_balances"] = poll_balances
+        else:
+            if was_down and isinstance(SESSION_CACHE.get(cache_key), dict):
+                SESSION_CACHE[cache_key]["down_notified"] = False
+                notify_cashier_state("✅ <b>عادت الكاشيرة للاتصال بنجاح</b>")
+
+        result["elapsed_ms"] = int((time.time() - t0) * 1000)
+        self._send_json(result)
 
     def _send_json(self, obj):
         self.send_response(200)
