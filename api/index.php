@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python (curl_cffi + moneyStatus: 5) + مصحح أخطاء مدمج + مراقبة السرعة
+ * النسخة الكاملة: TiDB Cloud + جسر Python (curl_cffi + moneyStatus: 5) + بحث تكراري ذكي لاستخراج رصيد اللاعب + مصحح أخطاء + مراقبة السرعة
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -829,22 +829,35 @@ function recordErrorLog(&$db, $botId, $endpoint, $playerId, $errMsg) {
     }
 }
 
-function extractBalanceFromPayload($data) {
-    if (!is_array($data)) return [null, ''];
-    $candidates = [];
-    if (isset($data['result']) && is_array($data['result'])) $candidates[] = $data['result'];
-    if (isset($data['data']) && is_array($data['data'])) $candidates[] = $data['data'];
-    $candidates[] = $data;
+function searchBalanceRecursive($node, &$foundCurr) {
+    if (!is_array($node)) return null;
+    if ($foundCurr === '' && isset($node['currencyCode']) && is_string($node['currencyCode']) && $node['currencyCode'] !== '') {
+        $foundCurr = $node['currencyCode'];
+    } elseif ($foundCurr === '' && isset($node['currency']) && is_string($node['currency']) && $node['currency'] !== '') {
+        $foundCurr = $node['currency'];
+    }
 
-    foreach ($candidates as $obj) {
-        foreach (['balance', 'availableBalance', 'amount', 'playerBalance'] as $k) {
-            if (isset($obj[$k]) && is_numeric($obj[$k])) {
-                $curr = (string)($obj['currencyCode'] ?? ($obj['currency'] ?? ''));
-                return [(float)$obj[$k], $curr];
-            }
+    $balKeys = ['balance', 'availablebalance', 'currentbalance', 'playerbalance', 'amount', 'money', 'funds'];
+    foreach ($node as $k => $v) {
+        if (is_string($k) && in_array(strtolower($k), $balKeys, true) && (is_int($v) || is_float($v) || (is_string($v) && is_numeric($v)))) {
+            return (float)$v;
         }
     }
-    return [null, ''];
+
+    foreach ($node as $v) {
+        if (is_array($v)) {
+            $sub = searchBalanceRecursive($v, $foundCurr);
+            if ($sub !== null) return $sub;
+        }
+    }
+    return null;
+}
+
+function extractBalanceFromPayload($data) {
+    if (!is_array($data)) return [null, ''];
+    $curr = '';
+    $bal = searchBalanceRecursive($data, $curr);
+    return [$bal, $curr];
 }
 
 function resolveAlertTargetChat($bot) {
