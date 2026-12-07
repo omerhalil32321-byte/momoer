@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python + تبويب إعدادات متكامل (أزرار وأسماء وترتيب وعجلة حظ واشتراك إجباري وكاش باك) + API SYRIA + تقارير الكروبات
+ * النسخة الكاملة: TiDB Cloud + جسر Python + ترتيب الأزرار بالبوت + لوحة إحصائيات و(أيام ماضية) + نسخ إعدادات بوت سابق عند الإضافة
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -223,6 +223,22 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
     ];
 }
 
+function applyCopiedBotSettings($sourceBot, $newId, $newName, $newToken, $newUsername = '') {
+    $cfg = getDefaultBotConfig($newId, $newName, $newToken, $newUsername);
+    $skipKeys = [
+        'id', 'name', 'token', 'username',
+        'cashier_url', 'cashier_user', 'cashier_pass', 'parent_id', 'proxy_url',
+        'api_syria_key', 'api_syria_url', 'syriatel_pin', 'shamcash_confirm_code',
+        'payment_methods'
+    ];
+    foreach ($sourceBot as $k => $v) {
+        if (!in_array($k, $skipKeys, true)) {
+            $cfg[$k] = $v;
+        }
+    }
+    return $cfg;
+}
+
 function normalizeBot(&$bot) {
     $defaults = getDefaultBotConfig($bot['id'] ?? 0, $bot['name'] ?? 'بوت', $bot['token'] ?? '', $bot['username'] ?? '');
     foreach ($defaults as $k => $v) {
@@ -356,7 +372,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + الكروبات + الإعدادات + API SYRIA + الكاشيرة
+// 3. دوال تلغرام + الكروبات + الإحصائيات + ترتيب الأزرار + API SYRIA + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -846,6 +862,172 @@ function getCashierBalance(&$bot) {
     return 'غير متوفر';
 }
 
+function buildMoneyReportText(&$db, $bot, $periodKey = 'today', $customDays = 0) {
+    $botId = $bot['id'];
+    $now = time();
+    $cutoffTs = 0;
+    $periodLabel = 'اليوم';
+
+    if ($periodKey === 'today') {
+        $cutoffTs = strtotime(date('Y-m-d 00:00:00'));
+        $periodLabel = 'اليوم';
+    } elseif ($periodKey === '7d') {
+        $cutoffTs = $now - (7 * 86400);
+        $periodLabel = 'آخر 7 أيام';
+    } elseif ($periodKey === '30d') {
+        $cutoffTs = $now - (30 * 86400);
+        $periodLabel = 'آخر 30 يوم';
+    } elseif ($periodKey === 'custom_days' && $customDays > 0) {
+        $cutoffTs = $now - ($customDays * 86400);
+        $periodLabel = "آخر {$customDays} يوم";
+    } elseif ($periodKey === 'all') {
+        $cutoffTs = 0;
+        $periodLabel = 'الكل';
+    }
+
+    $depApprovedAmt = 0; $depApprovedCnt = 0;
+    $depRejectedAmt = 0; $depRejectedCnt = 0;
+    $witApprovedAmt = 0; $witApprovedCnt = 0;
+    $witNetSentAmt  = 0;
+    $witFeesAmt     = 0;
+    $siteInAmt      = 0; $siteInCnt = 0;
+    $siteOutAmt     = 0; $siteOutCnt = 0;
+    $siteOutFeesAmt = 0;
+    $bonusesAmt     = 0; $bonusesCnt = 0;
+    $pendingCnt     = 0;
+
+    foreach ($db['transactions'] as $t) {
+        if (($t['bot_id'] ?? 0) != $botId) continue;
+        $txTs = strtotime((string)($t['date'] ?? ''));
+        $inRange = ($cutoffTs === 0) || ($txTs !== false && $txTs >= $cutoffTs);
+
+        if (($t['status'] ?? '') === 'pending' && $inRange) {
+            $pendingCnt++;
+        }
+
+        if (!$inRange) continue;
+
+        $type = $t['type'] ?? '';
+        $st   = $t['status'] ?? '';
+        $amt  = (float)($t['amount'] ?? 0);
+        $net  = (float)($t['net_amount'] ?? $amt);
+
+        if ($type === 'deposit') {
+            if ($st === 'approved') {
+                $depApprovedAmt += $amt;
+                $depApprovedCnt++;
+                $bVal = max(0, $net - $amt);
+                if ($bVal > 0) {
+                    $bonusesAmt += $bVal;
+                    $bonusesCnt++;
+                }
+            } elseif ($st === 'rejected') {
+                $depRejectedAmt += $amt;
+                $depRejectedCnt++;
+            }
+        } elseif ($type === 'withdraw') {
+            if ($st === 'approved') {
+                $witApprovedAmt += $amt;
+                $witNetSentAmt  += $net;
+                $witFeesAmt     += max(0, $amt - $net);
+                $witApprovedCnt++;
+            }
+        } elseif ($type === 'site_in') {
+            if ($st === 'approved') {
+                $siteInAmt += $amt;
+                $siteInCnt++;
+            }
+        } elseif ($type === 'site_out') {
+            if ($st === 'approved') {
+                $siteOutAmt += $amt;
+                $siteOutNet = $net;
+                $siteOutFeesAmt += max(0, $amt - $siteOutNet);
+                $siteOutCnt++;
+            }
+        }
+    }
+
+    $totalUsers = 0;
+    $newUsers = 0;
+    $totalBalances = 0;
+    foreach ($db['users'] as $u) {
+        if (($u['bot_id'] ?? 0) != $botId) continue;
+        $totalUsers++;
+        $totalBalances += (float)($u['balance'] ?? 0);
+        $jTs = strtotime((string)($u['joined_at'] ?? ''));
+        if ($cutoffTs === 0 || ($jTs !== false && $jTs >= $cutoffTs)) {
+            $newUsers++;
+        }
+    }
+
+    $netCash = $depApprovedAmt - $witApprovedAmt;
+    $siteNet = $siteInAmt - $siteOutAmt;
+    $totalBotIn = $depApprovedAmt + $bonusesAmt;
+
+    return "📊 <b>حركة الأموال — {$periodLabel}</b>\n"
+        . "━━━━━━━━━━━━━━━━━━━━\n"
+        . "📥 الإيداعات المقبولة: <b>" . number_format($depApprovedAmt) . "</b> — {$depApprovedCnt}\n"
+        . "❌ إيداعات مرفوضة: <b>" . number_format($depRejectedAmt) . "</b> — {$depRejectedCnt}\n"
+        . "📤 السحوبات المقبولة: <b>" . number_format($witApprovedAmt) . "</b> — {$witApprovedCnt}\n"
+        . "💸 عمولات السحب: <b>" . number_format($witFeesAmt) . "</b>\n"
+        . "📈 الصافي (إيداع - سحب): <b>" . number_format($netCash) . "</b>\n\n"
+        . "⬆️ تعبئة حسابات الموقع: <b>" . number_format($siteInAmt) . "</b> — {$siteInCnt}\n"
+        . "⬇️ سحب من الموقع: <b>" . number_format($siteOutAmt) . "</b> — {$siteOutCnt}\n"
+        . "⚖️ صافي الموقع (تعبئة - سحب): <b>" . number_format($siteNet) . "</b>\n"
+        . "💸 عمولات سحب الموقع: <b>" . number_format($siteOutFeesAmt) . "</b>\n\n"
+        . "🎁 بونصات: <b>" . number_format($bonusesAmt) . "</b> — {$bonusesCnt}\n"
+        . "👥 أرباح إحالة موزعة: <b>0</b> — 0\n"
+        . "↩️ أرباح إحالة مخصومة/ممسوحة: <b>0</b> — 0\n"
+        . "🎟️ أكواد هدايا: <b>0</b> — 0\n"
+        . "🔄 إهداءات بين المستخدمين: <b>0</b> — 0\n"
+        . "🛠️ تعديلات الإدارة بالبوت: +<b>0</b> / -<b>0</b>\n"
+        . "🛠️ خصم الإدارة من الموقع: <b>0</b> — 0\n\n"
+        . "📥 إجمالي دخول أرصدة البوت (إيداعات + بونصات): <b>" . number_format($totalBotIn) . "</b>\n"
+        . "📤 إجمالي السحب مع العمولة: <b>" . number_format($witApprovedAmt) . "</b>\n"
+        . "📤 إجمالي السحب بدون عمولة (الواصل للزبائن): <b>" . number_format($witNetSentAmt) . "</b>\n\n"
+        . "👤 مستخدمين جدد: <b>{$newUsers}</b> (الكل: <b>{$totalUsers}</b>)\n"
+        . "⏳ طلبات معلقة بالفترة: <b>{$pendingCnt}</b>\n"
+        . "💰 مجموع أرصدة البوت الآن: <b>" . number_format($totalBalances) . "</b>\n"
+        . "🎯 أرباح إحالة معلقة الآن: <b>0</b>";
+}
+
+function getMoneyStatsKeyboard($activePeriod = 'today', $customDays = 0) {
+    $tLbl = ($activePeriod === 'today') ? '• اليوم' : 'اليوم';
+    $wLbl = ($activePeriod === '7d') ? '• آخر 7 أيام' : 'آخر 7 أيام';
+    $mLbl = ($activePeriod === '30d') ? '• آخر 30 يوم' : 'آخر 30 يوم';
+    $aLbl = ($activePeriod === 'all') ? '• الكل' : 'الكل';
+    $dLbl = ($activePeriod === 'custom_days' && $customDays > 0) ? "• آخر {$customDays} يوم" : '📅 أيام ماضية';
+
+    return ['inline_keyboard' => [
+        [['text' => $tLbl, 'callback_data' => 'amoney_p_today'], ['text' => $wLbl, 'callback_data' => 'amoney_p_7d']],
+        [['text' => $mLbl, 'callback_data' => 'amoney_p_30d'], ['text' => $aLbl, 'callback_data' => 'amoney_p_all']],
+        [['text' => $dLbl, 'callback_data' => 'amoney_p_days']],
+        [['text' => '🔍 فحص كل اللاعبين', 'callback_data' => 'a_all_players']],
+        [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
+    ]];
+}
+
+function getButtonOrderAdminKeyboard($bot) {
+    $rows = [];
+    $btns = $bot['user_buttons'] ?? [];
+    foreach ($btns as $idx => $ub) {
+        $visIcon = !empty($ub['enabled']) ? '👁️' : '🙈';
+        $lbl = trim((string)($ub['label'] ?? 'زر'));
+        $rows[] = [
+            ['text' => $lbl, 'callback_data' => "ubtn_noop_{$idx}"],
+            ['text' => '⬆️', 'callback_data' => "ubtn_up_{$idx}"],
+            ['text' => '⬇️', 'callback_data' => "ubtn_down_{$idx}"],
+            ['text' => $visIcon, 'callback_data' => "ubtn_tog_{$idx}"]
+        ];
+    }
+    $rows[] = [
+        ['text' => '♻️ الترتيب الافتراضي', 'callback_data' => 'ubtn_reset'],
+        ['text' => '👀 معاينة القائمة', 'callback_data' => 'ubtn_preview']
+    ];
+    $rows[] = [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']];
+    return ['inline_keyboard' => $rows];
+}
+
 function processTransactionDecision(&$db, &$bot, &$tx, $act) {
     $botId = $bot['id'];
     $token = $bot['token'];
@@ -936,7 +1118,6 @@ function getUserMainKeyboard($bot, $user = []) {
         }
     }
 
-    // أزرار إضافية مخصصة للبوت
     foreach ($bot['custom_buttons'] ?? [] as $cIdx => $cbBtn) {
         $cLbl = trim((string)($cbBtn['label'] ?? ''));
         if ($cLbl !== '') {
@@ -944,7 +1125,6 @@ function getUserMainKeyboard($bot, $user = []) {
         }
     }
 
-    // زر المبرمج الإضافي إن كان مفعّلاً
     if (!empty($bot['dev_btn_enabled'])) {
         $devContact = trim((string)($bot['dev_contact'] ?? 'https://t.me/telegram'));
         if ($devContact !== '') {
@@ -1036,6 +1216,53 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
                 exit('OK');
             }
+        }
+
+        // فترات الإحصائيات و(أيام ماضية) للأدمن
+        if (preg_match('/^amoney_p_(today|7d|30d|all|days)$/', $data, $m) && $isAdmin($tgId)) {
+            $pMode = $m[1];
+            if ($pMode === 'days') {
+                setState($db, $botId, $tgId, 'await_admin_stats_days');
+                sendMsg($token, $chatId, "📅 أرسل عدد الأيام الماضية المطلوب عرض الإحصائيات لها (مثال: <code>14</code> أو <code>45</code>):");
+            } else {
+                editMsg($token, $chatId, $msgId, buildMoneyReportText($db, $bot, $pMode), getMoneyStatsKeyboard($pMode));
+            }
+            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
+            exit('OK');
+        }
+
+        // ترتيب الأزرار من البوت للأدمن
+        if (preg_match('/^ubtn_(up|down|tog|reset|preview|noop)(?:_(\d+))?$/', $data, $m) && $isAdmin($tgId)) {
+            $act = $m[1];
+            $idx = isset($m[2]) ? (int)$m[2] : -1;
+            $btns = &$bot['user_buttons'];
+            $cnt = count($btns);
+
+            if ($act === 'up' && $idx > 0 && $idx < $cnt) {
+                $tmp = $btns[$idx - 1];
+                $btns[$idx - 1] = $btns[$idx];
+                $btns[$idx] = $tmp;
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "🔢 <b>ترتيب الأزرار من البوت</b>\nاستخدم الأسهم لتحريك الأزرار أو 👁️/🙈 للإظهار والإخفاء:", getButtonOrderAdminKeyboard($bot));
+            } elseif ($act === 'down' && $idx >= 0 && $idx < ($cnt - 1)) {
+                $tmp = $btns[$idx + 1];
+                $btns[$idx + 1] = $btns[$idx];
+                $btns[$idx] = $tmp;
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "🔢 <b>ترتيب الأزرار من البوت</b>\nاستخدم الأسهم لتحريك الأزرار أو 👁️/🙈 للإظهار والإخفاء:", getButtonOrderAdminKeyboard($bot));
+            } elseif ($act === 'tog' && $idx >= 0 && $idx < $cnt) {
+                $btns[$idx]['enabled'] = empty($btns[$idx]['enabled']) ? 1 : 0;
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "🔢 <b>ترتيب الأزرار من البوت</b>\nاستخدم الأسهم لتحريك الأزرار أو 👁️/🙈 للإظهار والإخفاء:", getButtonOrderAdminKeyboard($bot));
+            } elseif ($act === 'reset') {
+                $bot['user_buttons'] = getDefaultUserButtonsConfig();
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "♻️ تم استعادة الترتيب الافتراضي للأزرار.", getButtonOrderAdminKeyboard($bot));
+            } elseif ($act === 'preview') {
+                sendMsg($token, $chatId, "👀 <b>معاينة قائمة المستخدم الحالية:</b>", getUserMainKeyboard($bot, $user));
+            }
+            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
+            exit('OK');
         }
 
         // أزرار مخصصة
@@ -1197,6 +1424,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     if ($res['ok']) {
                         $afterBal = getCashierBalance($bot);
                         $user['balance'] = 0;
+                        $db['transactions'][] = [
+                            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $user['full_name'],
+                            'type' => 'site_in', 'amount' => $siteAmt, 'net_amount' => $siteAmt, 'status' => 'approved', 'date' => date('Y-m-d H:i')
+                        ];
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم شحن <b>كل الرصيد</b> (" . fmtSettingVal($siteAmt) . ") إلى حسابك بالموقع (<code>{$user['site_username']}</code>)!", getUserMainKeyboard($bot, $user));
                         sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>تقرير شحن كل الرصيد للموقع</b>\n👤 {$user['full_name']} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة قبل: <code>{$beforeBal}</code>\n🏦 رصيد الكاشيرة بعد: <code>{$afterBal}</code>");
@@ -1231,6 +1462,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         $netAdd = $siteBal - ($siteBal * ($feePct / 100));
                         $user['balance'] += $netAdd;
                         $user['last_site_out_ts'] = time();
+                        $db['transactions'][] = [
+                            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $user['full_name'],
+                            'type' => 'site_out', 'amount' => $siteBal, 'net_amount' => $netAdd, 'status' => 'approved', 'date' => date('Y-m-d H:i')
+                        ];
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم سحب <b>كل رصيد الموقع</b> (" . fmtSettingVal($siteBal) . ") وإضافة <b>" . fmtSettingVal($netAdd) . "</b> لرصيد البوت!", getUserMainKeyboard($bot, $user));
                         sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>تقرير سحب كل الرصيد من الموقع</b>\n👤 {$user['full_name']} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المسحوب: <b>" . fmtSettingVal($siteBal) . "</b>\n🏦 رصيد الكاشيرة قبل: <code>{$beforeBal}</code>\n🏦 رصيد الكاشيرة بعد: <code>{$afterBal}</code>");
@@ -1420,6 +1655,12 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             if ($data === 'a_home') {
                 editMsg($token, $chatId, $msgId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>\nاختر القسم:", getAdminMainKeyboard($bot));
             }
+            elseif ($data === 'a_money') {
+                editMsg($token, $chatId, $msgId, buildMoneyReportText($db, $bot, 'today'), getMoneyStatsKeyboard('today'));
+            }
+            elseif ($data === 'a_btn_order') {
+                editMsg($token, $chatId, $msgId, "🔢 <b>ترتيب الأزرار من البوت</b>\nاستخدم الأسهم لتحريك الأزرار أو 👁️/🙈 للإظهار والإخفاء:", getButtonOrderAdminKeyboard($bot));
+            }
             elseif ($data === 'a_settings') {
                 editMsg($token, $chatId, $msgId, "⚙️ <b>الإعدادات والعمولات</b>\nيمكنك تعديل كافة الإعدادات والأزرار والأسماء والترتيب من لوحة التحكم:\n" . BASE_URL . "?page=bot&id={$botId}&tab=settings", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             }
@@ -1455,12 +1696,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             elseif ($data === 'a_groups') {
                 editMsg($token, $chatId, $msgId, formatGroupStatusText($bot), ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
-            }
-            elseif ($data === 'a_money') {
-                $dep = array_sum(array_map(fn($t) => ($t['bot_id']==$botId && $t['type']=='deposit' && $t['status']=='approved') ? $t['amount'] : 0, $db['transactions']));
-                $wit = array_sum(array_map(fn($t) => ($t['bot_id']==$botId && $t['type']=='withdraw' && $t['status']=='approved') ? $t['amount'] : 0, $db['transactions']));
-                $totBal = array_sum(array_map(fn($u) => $u['bot_id']==$botId ? $u['balance'] : 0, $db['users']));
-                editMsg($token, $chatId, $msgId, "📊 <b>حركة الأموال</b>\n\n📥 إجمالي الإيداعات: <b>" . number_format($dep) . "</b>\n📤 إجمالي السحوبات: <b>" . number_format($wit) . "</b>\n💰 مجموع أرصدة الزبائن: <b>" . number_format($totBal) . "</b>", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             }
             elseif ($data === 'a_broadcast') {
                 setState($db, $botId, $tgId, 'await_admin_broadcast');
@@ -1559,7 +1794,16 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
         $state = getState($db, $botId, $tgId);
         if (!empty($state['step'])) {
-            if ($state['step'] === 'await_admin_check_user' && $isAdmin($tgId)) {
+            if ($state['step'] === 'await_admin_stats_days' && $isAdmin($tgId)) {
+                $daysNum = (int)preg_replace('/[^\d]/', '', $text);
+                if ($daysNum <= 0) {
+                    sendMsg($token, $chatId, "❌ يرجى إرسال عدد أيام صحيح أكبر من 0 (مثال: <code>15</code>):");
+                } else {
+                    setState($db, $botId, $tgId, '');
+                    sendMsg($token, $chatId, buildMoneyReportText($db, $bot, 'custom_days', $daysNum), getMoneyStatsKeyboard('custom_days', $daysNum));
+                }
+            }
+            elseif ($state['step'] === 'await_admin_check_user' && $isAdmin($tgId)) {
                 setState($db, $botId, $tgId, '');
                 $tKey = "{$botId}_{$text}";
                 if (!isset($db['users'][$tKey])) {
@@ -1682,6 +1926,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     if ($res['ok']) {
                         $afterBal = getCashierBalance($bot);
                         $user['balance'] -= $amt;
+                        $db['transactions'][] = [
+                            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
+                            'type' => 'site_in', 'amount' => $siteAmt, 'net_amount' => $siteAmt, 'status' => 'approved', 'date' => date('Y-m-d H:i')
+                        ];
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم شحن حسابك بالموقع (<code>{$user['site_username']}</code>) بمبلغ <b>" . fmtSettingVal($siteAmt) . "</b> بنجاح!", getUserMainKeyboard($bot, $user));
                         sendGroupAlert($db, $bot, 'group_site_ops', "📊 <b>تقرير تعبئة حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة قبل: <code>{$beforeBal}</code>\n🏦 رصيد الكاشيرة بعد: <code>{$afterBal}</code>");
@@ -1709,6 +1957,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         $netAdd = $amt - ($amt * ($feePct / 100));
                         $user['balance'] += $netAdd;
                         $user['last_site_out_ts'] = time();
+                        $db['transactions'][] = [
+                            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
+                            'type' => 'site_out', 'amount' => $amt, 'net_amount' => $netAdd, 'status' => 'approved', 'date' => date('Y-m-d H:i')
+                        ];
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم سحب <b>" . fmtSettingVal($amt) . "</b> من حسابك بالموقع وإضافة <b>" . fmtSettingVal($netAdd) . "</b> لرصيد البوت!", getUserMainKeyboard($bot, $user));
                         sendGroupAlert($db, $bot, 'group_site_ops', "📊 <b>تقرير سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💰 المبلغ: <b>" . fmtSettingVal($amt) . "</b>\n🏦 رصيد الكاشيرة قبل: <code>{$beforeBal}</code>\n🏦 رصيد الكاشيرة بعد: <code>{$afterBal}</code>");
@@ -1978,9 +2230,22 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['create_bot'])) {
         $id = $db['next_bot_id']++;
         $tk = trim($_POST['token']);
+        $bName = trim($_POST['name']);
+        $copySourceId = (int)($_POST['copy_from_bot_id'] ?? 0);
         $me = tgReq($tk, 'getMe');
         $bUser = $me['result']['username'] ?? '';
-        $db['bots'][] = getDefaultBotConfig($id, trim($_POST['name']), $tk, $bUser);
+
+        if ($copySourceId > 0) {
+            $srcBot = getBotById($db, $copySourceId);
+            if ($srcBot) {
+                $db['bots'][] = applyCopiedBotSettings($srcBot, $id, $bName, $tk, $bUser);
+            } else {
+                $db['bots'][] = getDefaultBotConfig($id, $bName, $tk, $bUser);
+            }
+        } else {
+            $db['bots'][] = getDefaultBotConfig($id, $bName, $tk, $bUser);
+        }
+
         saveDB($db);
         tgReq($tk, 'setWebhook', ['url' => BASE_URL . "?webhook=1&bot_id={$id}"]);
         header("Location: ?page=bot&id={$id}"); exit;
@@ -2013,13 +2278,11 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 saveDB($db); $flash = "✅ تم حفظ إعدادات الكاشيرة بنجاح";
             }
             if (isset($_POST['save_full_settings'])) {
-                // التشغيل
                 $b['notify_user_decisions'] = !empty($_POST['notify_user_decisions']) ? 1 : 0;
                 $b['require_receipt_photo'] = !empty($_POST['require_receipt_photo']) ? 1 : 0;
                 $b['auto_ref_payout']       = !empty($_POST['auto_ref_payout']) ? 1 : 0;
                 $b['daily_report_enabled']  = !empty($_POST['daily_report_enabled']) ? 1 : 0;
 
-                // أزرار إضافية
                 $b['loss_calc_mode']         = in_array($_POST['loss_calc_mode'] ?? 'site_ops', ['site_ops', 'bot_ops'], true) ? $_POST['loss_calc_mode'] : 'site_ops';
                 $b['syp_cashback_enabled']   = !empty($_POST['syp_cashback_enabled']) ? 1 : 0;
                 $b['syp_cashback_pct']       = (float)($_POST['syp_cashback_pct'] ?? 5);
@@ -2030,7 +2293,6 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['dev_btn_name']           = trim($_POST['dev_btn_name'] ?? 'مبرمج بوتات');
                 $b['dev_contact']            = trim($_POST['dev_contact'] ?? '');
 
-                // عجلة الحظ
                 $b['wheel_enabled']     = !empty($_POST['wheel_enabled']) ? 1 : 0;
                 $b['wheel_min_deposit'] = (float)($_POST['wheel_min_deposit'] ?? 1000);
                 $b['wheel_daily_limit'] = max(1, (int)($_POST['wheel_daily_limit'] ?? 1));
@@ -2054,7 +2316,6 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $b['wheel_slots'] = $newSlots;
 
-                // أزرار مخصصة
                 $custList = [];
                 $cLbls = $_POST['cust_label'] ?? [];
                 $cReps = $_POST['cust_reply'] ?? [];
@@ -2073,18 +2334,15 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $b['custom_buttons'] = $custList;
 
-                // الاشتراك الإجباري بالقناة
                 $b['force_channel']       = trim($_POST['force_channel'] ?? '');
                 $b['force_channel_url']   = trim($_POST['force_channel_url'] ?? '');
                 $b['force_channel_check'] = !empty($_POST['force_channel_check']) ? 1 : 0;
 
-                // الروابط والدعم
                 $b['site_url']            = trim($_POST['site_url'] ?? 'https://www.ichancy300.com');
                 $b['site_url_2']          = trim($_POST['site_url_2'] ?? '');
                 $b['support_username']    = trim($_POST['support_username'] ?? '');
                 $b['player_email_domain'] = trim($_POST['player_email_domain'] ?? 'player.nsp');
 
-                // المبالغ والنسب
                 $b['min_deposit']               = (float)($_POST['min_deposit'] ?? 0);
                 $b['min_withdraw']              = (float)($_POST['min_withdraw'] ?? 200);
                 $b['min_site_deposit']          = (float)($_POST['min_site_deposit'] ?? 200);
@@ -2105,13 +2363,11 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['cashback_pct']              = (float)($_POST['cashback_pct'] ?? 5);
                 $b['debt_weekly_loss_min']      = (float)($_POST['debt_weekly_loss_min'] ?? 3000);
 
-                // النصوص
                 $b['welcome_msg']     = trim($_POST['welcome_msg'] ?? '');
                 $b['offers_text']     = trim($_POST['offers_text'] ?? '');
                 $b['terms_text']      = trim($_POST['terms_text'] ?? '');
                 $b['maintenance_msg'] = trim($_POST['maintenance_msg'] ?? '');
 
-                // أسماء الأزرار وترتيبها بالسطر
                 $btnLabels  = $_POST['ub_label'] ?? [];
                 $btnRows    = $_POST['ub_row'] ?? [];
                 $btnEnabled = $_POST['ub_enabled'] ?? [];
@@ -2386,6 +2642,15 @@ $botTab = $_GET['tab'] ?? 'overview';
                 <form method="POST" class="grid2">
                     <div><label>اسم البوت</label><input name="name" required placeholder="بوت - إيشانسي - ملاك"></div>
                     <div><label>توكن البوت (من BotFather)</label><input name="token" required placeholder="9099632286:AAH..."></div>
+                    <div>
+                        <label>نسخ إعدادات بوت قديم (ما عدا الكاشيرة وحسابات الإيداع والسحب)</label>
+                        <select name="copy_from_bot_id">
+                            <option value="0">بدون نسخ (إعدادات افتراضية)</option>
+                            <?php foreach ($db['bots'] as $srcB): ?>
+                                <option value="<?= (int)$srcB['id'] ?>">نسخ من: <?= htmlspecialchars($srcB['name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
                     <div style="align-self:end;"><button name="create_bot" class="btn" style="width:100%;">إضافة وربط تلقائي</button></div>
                 </form>
             </div>
@@ -2479,7 +2744,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                 <form method="POST">
                     <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
 
-                    <!-- 1. التشغيل -->
                     <div class="card">
                         <h3 style="margin-top:0;">⚙️ التشغيل</h3>
                         <label class="chk-row"><input type="checkbox" name="notify_user_decisions" value="1" <?= !empty($b['notify_user_decisions']) ? 'checked' : '' ?>> إرسال الإشعارات للمستخدمين (إذا أردت التحديد انظر رسالة الصرافة والمرسل يرتاح يستخدمهم)</label>
@@ -2488,7 +2752,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <label class="chk-row"><input type="checkbox" name="daily_report_enabled" value="1" <?= !empty($b['daily_report_enabled']) ? 'checked' : '' ?>> إرسال تقرير يومي الساعة 11 بالليل (توقيت دمشق) لكروب التقارير أو للأدمن الأساسي</label>
                     </div>
 
-                    <!-- 2. أزرار إضافية لهذا البوت -->
                     <div class="card">
                         <h3 style="margin-top:0;">🎛️ أزرار إضافية لهذا البوت</h3>
                         <div class="hint-box">تشتغل لكل بوت لحاله وما تشتغل عن غير بوت.</div>
@@ -2522,7 +2785,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         </div>
                     </div>
 
-                    <!-- 3. عجلة الحظ -->
                     <div class="card">
                         <h3 style="margin-top:0;">🎡 عجلة الحظ</h3>
                         <div class="hint-box">تفتح من زر بالبوت؛ الزبون يأخذ لفة مع كل شحنة مقبولة بالمبلغ أو أكثر (بدون بونص بس الكاشيرة ما تعلم عليه).</div>
@@ -2548,7 +2810,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <div class="hint-box" style="margin-top:10px;">أرقام خانة الكاشيرة هي المبالغ في حساب رصيد الزبون؛ ربح الفوز يطلعله بالبوت (0 = بدون مبلغ).</div>
                     </div>
 
-                    <!-- 4. أزرار مخصصة -->
                     <div class="card">
                         <h3 style="margin-top:0;">🧩 أزرار مخصصة</h3>
                         <div class="hint-box">كل زر يطلع بقائمة البوت تحت الأزرار الأساسية، ولما الزبون يكبس عليه يوصله النص اللي كتبتو. رد قد ما بدك.</div>
@@ -2564,7 +2825,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <button name="add_cust_btn" value="1" class="btn btn-dark btn-sm">+ زيد زر</button>
                     </div>
 
-                    <!-- 5. الاشتراك الإجباري بالقناة -->
                     <div class="card">
                         <h3 style="margin-top:0;">📢 الاشتراك الإجباري بالقناة</h3>
                         <div class="hint-box">المستخدم ما يقدر يستخدم البوت إلا بعد ما يشترك بالقناة، ارفع البوت أدمن بالقناة أولاً؛ اترك فاضي ليوقف التحقق.</div>
@@ -2578,7 +2838,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <label class="chk-row"><input type="checkbox" name="force_channel_check" value="1" <?= !empty($b['force_channel_check']) ? 'checked' : '' ?>> فحص القناة (بعد الحفظ)</label>
                     </div>
 
-                    <!-- 6. الروابط والدعم -->
                     <div class="card">
                         <h3 style="margin-top:0;">🔗 الروابط والدعم</h3>
                         <label>رابط الموقع (زر الدخول)</label>
@@ -2595,7 +2854,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <div class="hint-box">الحساب الجديد يستخرج كـ <code>@username_domain</code></div>
                     </div>
 
-                    <!-- 7. المبالغ والنسب -->
                     <div class="card">
                         <h3 style="margin-top:0;">💰 المبالغ والنسب</h3>
                         <div class="grid2">
@@ -2620,7 +2878,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <div class="hint-box">للحوالات بالدولار المستحق عنها (للتحقق (0 = مراجعة يدوية)). مبلغ الموقع = مبلغ البوت × هذا الرقم.</div>
                     </div>
 
-                    <!-- 8. النصوص -->
                     <div class="card">
                         <h3 style="margin-top:0;">📝 النصوص</h3>
                         <label>رسالة الترحيب</label>
@@ -2637,7 +2894,6 @@ $botTab = $_GET['tab'] ?? 'overview';
                         <textarea name="maintenance_msg" rows="2"><?= htmlspecialchars($b['maintenance_msg'] ?? '') ?></textarea>
                     </div>
 
-                    <!-- 9. أسماء الأزرار وترتيبها بالسطر -->
                     <div class="card">
                         <h3 style="margin-top:0;">🔤 أسماء الأزرار وترتيبها بالسطر</h3>
                         <div class="hint-box">الزرها فاضية لتستخدم الاسم الافتراضي؛ جنب كل زر اختار: — لحاله سطر — زرين جنب بعض — ثلاثة جنب بعض. الأزرار المتتالية في إنها نفس الاختيار تطلعن جنب بعض.</div>
