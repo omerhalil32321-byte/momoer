@@ -1,12 +1,15 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * تسريع استقبال الأوامر الخارجية + شحن موقع سريع + سحب موقع مؤكد + حفظ دائم لبيانات المستخدمين
+ * النسخة الكاملة الشاملة: جميع الميزات والإعدادات + استجابة فورية للأزرار + تأكد 3 مرات عند الانقطاع + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
 header('Content-Type: text/html; charset=utf-8');
 
+// =========================================================================
+// 1. الإعدادات الأساسية وبيانات قاعدة البيانات (TiDB Cloud)
+// =========================================================================
 define('ADMIN_EMAIL', getenv('ADMIN_EMAIL') ?: 'admin@example.com');
 define('ADMIN_PASS',  getenv('ADMIN_PASS')  ?: '123456');
 define('AUTH_SECRET', getenv('AUTH_SECRET') ?: 'center_secret_2026_key');
@@ -23,6 +26,9 @@ $proto = (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) ? $_SERVER['HTTP_X_FORWARD
 $host  = $_SERVER['HTTP_HOST'] ?? 'localhost';
 define('BASE_URL', $proto . "://" . $host . "/");
 
+// =========================================================================
+// 2. نظام التخزين الدائم (TiDB Cloud عبر PDO + SSL)
+// =========================================================================
 function getPDO() {
     static $pdo = null;
     if ($pdo === null) {
@@ -364,6 +370,9 @@ function &getBotById(&$db, $id) {
     return $null;
 }
 
+// =========================================================================
+// 3. دوال تلغرام + الكروبات + الإحصائيات + فحص اللاعبين + الكاشيرة
+// =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
     curl_setopt_array($ch, [
@@ -865,7 +874,7 @@ function resolveAlertTargetChat($bot) {
     return !empty($admins) ? (string)$admins[0] : '';
 }
 
-function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabel = '', $timeoutSec = 18) {
+function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabel = '', $timeoutSec = 30) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'error_type' => 'error', 'error' => 'بيانات الكاشيرة غير مكتملة'];
     }
@@ -926,7 +935,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
 }
 
 function siteReadAgentWallet(&$bot, &$dbRef = null) {
-    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', 6);
+    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', 10);
     if (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) {
         return (float)$r['balance'];
     }
@@ -938,7 +947,7 @@ function siteReadPlayerInfo(&$bot, $u, &$dbRef = null) {
     if ($pid === '') {
         return ['ok' => false, 'balance' => null, 'currency' => ($bot['currency'] ?: 'NPS'), 'error' => 'معرف اللاعب غير متوفر'];
     }
-    $r = siteBridgeAction($bot, 'player_wallet', ['player_id' => $pid], $dbRef, 'رصيد اللاعب', 6);
+    $r = siteBridgeAction($bot, 'player_wallet', ['player_id' => $pid], $dbRef, 'رصيد اللاعب', 10);
     if (!empty($r['ok'])) {
         $bal = (isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
         $cur = !empty($r['currency']) ? (string)$r['currency'] : ($bot['currency'] ?: 'NPS');
@@ -962,7 +971,7 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'status_label' => 'فاشل ❌', 'reason' => 'بيانات الكاشيرة غير مكتملة'];
     }
-    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'فحص الكاشيرة', 8);
+    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'فحص الكاشيرة', 10);
     if (!empty($r['ok'])) {
         $balStr = (isset($r['balance']) && is_numeric($r['balance'])) ? fmtSettingVal((float)$r['balance']) : 'متصل';
         return ['ok' => true, 'status_label' => 'ناجح ✅', 'balance' => $balStr, 'ms' => $r['elapsed_ms'] ?? 0, 'reason' => ''];
@@ -983,11 +992,11 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         return;
     }
 
-    // 1) خصم فوري من رصيد البوت وحفظ بيانات المستخدم الأساسية
+    // 1) خصم من رصيد البوت أول شي بخطوة وحدة
     $user['balance'] = round($curBal - $botAmt, 2);
     saveDB($db);
 
-    // 2) إعلام فوري خلال ثوانٍ ثم تنفيذ الشحن السريع للموقع
+    // 2) رسالة جاري + تنفيذ الشحن مع التأكد 3 مرات عند الانقطاع
     sendMsg($token, $chatId, "⏳ جاري شحن حسابك...");
 
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
@@ -995,7 +1004,7 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
     $siteAmt = round($botAmt * $rate, 2);
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
 
-    $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع', 4);
+    $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع', 30);
     if (!empty($moveRes['ok'])) {
         $db['transactions'][] = [
             'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
@@ -1007,7 +1016,7 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         return;
     }
 
-    // إرجاع المبلغ للزبون فوراً في حال الفشل أو الانقطاع وإبلاغه بالسبب
+    // بعد الفشل أو عدم التأكد بعد 3 محاولات على رصيد اللاعب يُعاد الرصيد للبوت
     $user['balance'] = round((float)($user['balance'] ?? 0) + $botAmt, 2);
     saveDB($db);
 
@@ -1361,7 +1370,7 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
                 $wRes = siteBridgeAction($bot, 'move_verified', [
                     'player_id' => (string)($u['site_player_id'] ?: $u['site_username']),
                     'amount' => -abs($sBal)
-                ], $db, 'سحب جماعي موقع', 12);
+                ], $db, 'سحب جماعي موقع', 30);
                 if (!empty($wRes['ok'])) {
                     $u['balance'] = round((float)($u['balance'] ?? 0) + $sBal, 2);
                     $moved++; $totalMoved += $sBal;
@@ -1531,7 +1540,7 @@ function getAdminMainKeyboard($bot) {
 }
 
 // =========================================================================
-// 4. مستقبل Webhook تلغرام (سريع للاستجابة الفورية + حفظ دائم للبيانات)
+// 4. مستقبل Webhook تلغرام
 // =========================================================================
 if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     $botId = (int)$_GET['bot_id'];
@@ -1548,7 +1557,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
-        // إجابة فورية لتلغرام لتسريع الضغط على الأزرار
         ackCb($token, $cb['id'] ?? '');
         $data = $cb['data'] ?? '';
         $chatId = $cb['message']['chat']['id'];
@@ -2069,7 +2077,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $newUsername = $state['temp']['username']; $newPassword = $text;
                     $dom = trim((string)($bot['player_email_domain'] ?? 'player.local')) ?: 'player.local';
                     sendMsg($token, $chatId, "⏳ جاري إنشاء الحساب...");
-                    $res = siteBridgeAction($bot, 'register_player', ['login' => $newUsername, 'password' => $newPassword, 'email_domain' => $dom], $db, 'إنشاء حساب موقع', 12);
+                    $res = siteBridgeAction($bot, 'register_player', ['login' => $newUsername, 'password' => $newPassword, 'email_domain' => $dom], $db, 'إنشاء حساب موقع', 30);
                     setState($db, $botId, $tgId, '', [], false);
                     if (!empty($res['ok'])) {
                         $user['site_username'] = $newUsername; $user['site_password'] = $newPassword; $user['site_player_id'] = (string)($res['player_id'] ?? '');
