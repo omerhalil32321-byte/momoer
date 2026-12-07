@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python (curl_cffi) + شحن وسحب حقيقي بـ moneyStatus: 5 + فحص رصيد اللاعب 3 مرات عند انقطاع الاتصال + مراقبة السرعة
+ * النسخة الكاملة: TiDB Cloud + جسر Python + تثبيت الأزرار + شحن وسحب حقيقي 100% بدون أي عمليات وهمية
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -833,7 +833,7 @@ function recordSpeedLog(&$db, $botId, $opLabel, $elapsedMs, $statusLabel) {
 
 function cashierReq(&$bot, $endpoint, $payload = [], &$dbRef = null, $opLabel = '') {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
-        return ['ok' => false, 'error' => 'بيانات الكاشيرة غير مكتملة في لوحة التحكم'];
+        return ['ok' => false, 'network_lost' => false, 'error' => 'بيانات الكاشيرة غير مكتملة في لوحة التحكم'];
     }
     $bridgeUrl = rtrim(BASE_URL, '/') . '/api/cashier';
     $body = [
@@ -959,6 +959,11 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         return;
     }
 
+    if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
+        sendMsg($token, $chatId, "❌ الكاشيرة غير مربوطة في إعدادات البوت، لا يمكن تنفيذ الشحن حالياً.");
+        return;
+    }
+
     // 1. خصم المبلغ من رصيد البوت أولاً بخطوة واحدة
     $user['balance'] = $curBotBal - $botAmountToDeduct;
     saveDB($db);
@@ -988,7 +993,6 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
     ], $db, 'شحن موقع');
 
     if (!empty($depRes['ok'])) {
-        // 6. الرد على الزبون ثم قراءة رصيد الكاشيرة من جديد وإرسال التقرير للكروب
         $db['transactions'][] = [
             'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
             'type' => 'site_in', 'amount' => $siteAmount, 'net_amount' => $siteAmount, 'status' => 'approved', 'date' => date('Y-m-d H:i')
@@ -1002,7 +1006,6 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         return;
     }
 
-    // في حال رفض الموقع بشكل واضح -> إرجاع المبلغ للزبون فوراً
     if (empty($depRes['network_lost'])) {
         $user['balance'] = (float)($user['balance'] ?? 0) + $botAmountToDeduct;
         saveDB($db);
@@ -1010,7 +1013,6 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         return;
     }
 
-    // في حال انقطاع الاتصال: لا نعيد الإرسال أبداً، ونقرأ رصيد اللاعب 3 مرات من الجسر ومقارنته برصيده قبل العملية
     $confirmedDone = false;
     if ($beforePlayerBal !== null && !empty($depRes['poll_balances']) && is_array($depRes['poll_balances'])) {
         foreach ($depRes['poll_balances'] as $polBal) {
@@ -1033,7 +1035,6 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         return;
     }
 
-    // إذا لم يتأكد بعد الانقطاع -> تعليق للمراجعة اليدوية من الأدمن (أأمن من الإرجاع التلقائي)
     $txId = $db['next_tx_id']++;
     $db['transactions'][] = [
         'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
@@ -1048,7 +1049,6 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
 function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullName, $siteAmountRequested) {
     $token = $bot['token'];
 
-    // 1. التأكد من المهلة بين سحب والتاني
     $waitMin = (int)($bot['site_withdraw_wait_min'] ?? 0);
     $lastSiteOut = (int)($user['last_site_out_ts'] ?? 0);
     if ($waitMin > 0 && $lastSiteOut > 0 && (time() - $lastSiteOut) < ($waitMin * 60)) {
@@ -1062,27 +1062,34 @@ function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $f
         return;
     }
 
+    if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
+        sendMsg($token, $chatId, "❌ الكاشيرة غير مربوطة في إعدادات البوت، لا يمكن تنفيذ السحب حالياً.");
+        return;
+    }
+
     sendMsg($token, $chatId, "⏳ جاري التحقق وتنفيذ السحب من الموقع...");
 
-    // 2. قراءة رصيد الكاشيرة ورصيد الزبون على الموقع قبل التنفيذ
     $beforeCashierBal = getCashierBalance($bot, $db);
     $pInfo = getPlayerSiteBalanceAndCurrency($bot, $user, $db);
-    $beforePlayerBal = (!empty($pInfo['ok']) && $pInfo['balance'] !== null) ? (float)$pInfo['balance'] : null;
+    if (empty($pInfo['ok']) || $pInfo['balance'] === null) {
+        sendMsg($token, $chatId, "❌ تعذر قراءة رصيدك الحالي على الموقع من الكاشيرة: " . htmlspecialchars((string)($pInfo['error'] ?? 'غير متوفر')), getUserMainKeyboard($bot, $user));
+        return;
+    }
+
+    $beforePlayerBal = (float)$pInfo['balance'];
     $currCode = !empty($pInfo['currency']) ? $pInfo['currency'] : ($bot['currency'] ?: 'NPS');
 
-    if ($beforePlayerBal !== null && $beforePlayerBal < $siteAmountRequested) {
+    if ($beforePlayerBal < $siteAmountRequested) {
         sendMsg($token, $chatId, "❌ رصيدك على الموقع (" . fmtSettingVal($beforePlayerBal) . ") أقل من المبلغ المطلوب (" . fmtSettingVal($siteAmountRequested) . ").");
         return;
     }
 
-    // 3. حساب المبلغ المضاف للبوت: (المبلغ ÷ سعر التحويل) - عمولة سحب الموقع
     $siteRate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($siteRate <= 0) $siteRate = 1;
     $baseBotAmt = $siteAmountRequested / $siteRate;
     $feePct = (float)($bot['site_withdraw_fee_pct'] ?? 0);
     $netBotAdd = round($baseBotAmt - ($baseBotAmt * ($feePct / 100)), 2);
 
-    // 4. إرسال طلب السحب بمبلغ سالب و moneyStatus: 5
     $playerId = $user['site_player_id'] ?: $user['site_username'];
     $negAmount = -abs((float)$siteAmountRequested);
     $witRes = cashierReq($bot, 'Player/withdrawFromPlayer', [
@@ -1114,9 +1121,8 @@ function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $f
         return;
     }
 
-    // في حال انقطاع الاتصال أثناء السحب: قراءة رصيد اللاعب 3 مرات ومقارنته مع رصيده قبل العملية
     $confirmedDone = false;
-    if ($beforePlayerBal !== null && !empty($witRes['poll_balances']) && is_array($witRes['poll_balances'])) {
+    if (!empty($witRes['poll_balances']) && is_array($witRes['poll_balances'])) {
         foreach ($witRes['poll_balances'] as $polBal) {
             if (abs(($beforePlayerBal - (float)$polBal) - $siteAmountRequested) <= 0.05) {
                 $confirmedDone = true;
@@ -1154,7 +1160,7 @@ function buildSiteMenuPayload(&$bot, &$user) {
     $hasAcc = !empty($user['site_username']);
     if ($hasAcc) {
         $liveSiteBal = getPlayerSiteLiveBalance($bot, $user);
-        $siteBalDisplay = ($liveSiteBal !== null) ? "<b>{$liveSiteBal}</b>" : "<i>غير متوفر</i>";
+        $siteBalDisplay = ($liveSiteBal !== null && $liveSiteBal !== '—') ? "<b>{$liveSiteBal}</b>" : "<i>غير متوفر (تحقق من ربط الكاشيرة)</i>";
         $kb = ['inline_keyboard' => [
             [['text' => '⚡ شحن حساب الموقع', 'callback_data' => 'u_site_in'], ['text' => '⚡ شحن كل الرصيد', 'callback_data' => 'u_site_in_all']],
             [['text' => '💸 سحب من الموقع', 'callback_data' => 'u_site_out'], ['text' => '💸 سحب كل الرصيد', 'callback_data' => 'u_site_out_all']],
@@ -1961,7 +1967,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             exit('OK');
         }
 
-        // شحن كل الرصيد أو سحب كل الرصيد من الموقع
         if ($data === 'u_site_in_all') {
             if (empty($user['site_username'])) {
                 sendMsg($token, $chatId, "❌ ليس لديك حساب إيشانسي مسجل بعد.");
@@ -2532,7 +2537,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     }
                 }
             }
-            // --- شحن حساب الموقع ---
             elseif ($state['step'] === 'await_site_in_amt') {
                 $amt = (float)$text;
                 $minSiteIn = (float)($bot['min_site_deposit'] ?? 0);
@@ -2543,7 +2547,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     executeSiteDepositFlow($db, $bot, $user, $botId, $chatId, $tgId, $fullName, $amt);
                 }
             }
-            // --- سحب من حساب الموقع ---
             elseif ($state['step'] === 'await_site_out_amt') {
                 $amt = (float)$text;
                 if ($amt <= 0) {
