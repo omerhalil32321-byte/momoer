@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python + عرض رصيد حساب الموقع الحالي للزبون + تبديل مواقع الأزرار + شحن وسحب حقيقي
+ * النسخة الكاملة: TiDB Cloud + جسر Python سريع + تحقق حقيقي للشحن والسحب من الموقع + زر فحص حالة الكاشيرة وسبب الفشل في اللوحة الخارجية الأساسية
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -366,7 +366,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + الكروبات + الإحصائيات + فحص اللاعبين + الكاشيرة
+// 3. دوال تلغرام + الكروبات + الإحصائيات + فحص اللاعبين + الكاشيرة السريعة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -375,7 +375,7 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT => 15
+        CURLOPT_TIMEOUT => 10
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -414,7 +414,8 @@ function sendMethodCardToUser($token, $chatId, $pm, $caption) {
                     'photo' => new CURLFile($tmpFile),
                     'caption' => $caption,
                     'parse_mode' => 'HTML'
-                ]
+                ],
+                CURLOPT_TIMEOUT => 12
             ]);
             curl_exec($chP);
             curl_close($chP);
@@ -505,7 +506,7 @@ function apiSyriaRequest($bot, $method, $queryParams = [], $postFields = [], $is
     $ch = curl_init($url);
     $opts = [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 20,
+        CURLOPT_TIMEOUT => 14,
         CURLOPT_SSL_VERIFYPEER => false
     ];
 
@@ -832,7 +833,7 @@ function cashierReq(&$bot, $endpoint, $payload = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($body),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT => 25,
+        CURLOPT_TIMEOUT => 14,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
     $res = curl_exec($ch);
@@ -840,8 +841,44 @@ function cashierReq(&$bot, $endpoint, $payload = []) {
     curl_close($ch);
 
     $data = json_decode($res, true);
-    if (is_array($data)) return $data;
+    if (is_array($data)) {
+        if (!empty($data['ok']) && isset($data['data']) && is_array($data['data'])) {
+            $notif = $data['data']['notification'] ?? null;
+            if (is_array($notif) && !empty($notif[0]['isError'])) {
+                return ['ok' => false, 'error' => $notif[0]['content'] ?? 'رفضت الكاشيرة العملية'];
+            }
+        }
+        return $data;
+    }
     return ['ok' => false, 'error' => $err ?: 'استجابة غير صالحة من جسر الكاشيرة'];
+}
+
+function testCashierConnectionDetailed(&$bot) {
+    if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
+        return [
+            'ok' => false,
+            'status_label' => 'فاشل ❌',
+            'reason' => 'اسم المستخدم أو كلمة سر الكاشيرة غير مدخلة في إعدادات الكاشيرة'
+        ];
+    }
+    $res = cashierReq($bot, 'Agent/getAgentWallet', []);
+    if (!empty($res['ok'])) {
+        $d = $res['data'] ?? [];
+        $bal = $d['result']['balance'] ?? $d['result']['availableBalance'] ?? $d['balance'] ?? $d['result']['amount'] ?? null;
+        $balStr = is_numeric($bal) ? fmtSettingVal($bal) : 'متصل';
+        return [
+            'ok' => true,
+            'status_label' => 'ناجح ✅',
+            'balance' => $balStr,
+            'method' => $res['method'] ?? 'bridge',
+            'reason' => 'الاتصال بالكاشيرة شغال بنجاح'
+        ];
+    }
+    return [
+        'ok' => false,
+        'status_label' => 'فاشل ❌',
+        'reason' => (string)($res['error'] ?? 'تعذر الاتصال بالكاشيرة')
+    ];
 }
 
 function getCashierBalance(&$bot) {
@@ -1667,6 +1704,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             exit('OK');
         }
 
+        // شحن كل الرصيد أو سحب كل الرصيد من الموقع (حقيقي وسريع + المبلغ الحالي + رصيد الكاشيرة قبل وبعد)
         if ($data === 'u_site_in_all') {
             if (empty($user['site_username'])) {
                 sendMsg($token, $chatId, "❌ ليس لديك حساب إيشانسي مسجل بعد.");
@@ -2034,10 +2072,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 sendMsg($token, $chatId, "📢 أرسل الرسالة التي تريد إذاعتها لكل مستخدمي البوت:");
             }
             elseif ($data === 'a_check_cashier') {
-                $chk = cashierReq($bot, 'Agent/getAgentWallet', []);
-                $balNow = getCashierBalance($bot);
-                $st = $chk['ok'] ? "🟢 الكاشيرة متصلة وتعمل بنجاح • الرصيد: <b>{$balNow}</b>" : '🔴 تعذر الاتصال بالكاشيرة: ' . ($chk['error'] ?? '');
-                editMsg($token, $chatId, $msgId, "🔌 <b>فحص الكاشيرة</b>\n\nالحالة: {$st}", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
+                $chkInfo = testCashierConnectionDetailed($bot);
+                $st = $chkInfo['ok']
+                    ? "الاتصال: <b>ناجح ✅</b>\nالرصيد الحالي: <b>" . htmlspecialchars((string)($chkInfo['balance'] ?? 'متصل')) . "</b>"
+                    : "الاتصال: <b>فاشل ❌</b>\nالسبب: <code>" . htmlspecialchars((string)($chkInfo['reason'] ?? '')) . "</code>";
+                editMsg($token, $chatId, $msgId, "🔌 <b>فحص حالة الكاشيرة</b>\n\n{$st}", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             }
         }
         elseif (preg_match('/^(approve|reject)_tx_(\d+)$/', $data, $m)) {
@@ -2279,6 +2318,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     }
                 }
             }
+            // --- شحن حقيقي وسريع لحساب الموقع + المبلغ الحالي + رصيد الكاشيرة قبل وبعد ---
             elseif ($state['step'] === 'await_site_in_amt') {
                 $amt = (float)$text;
                 $minSiteIn = (float)($bot['min_site_deposit'] ?? 0);
@@ -2310,6 +2350,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     }
                 }
             }
+            // --- سحب حقيقي وسريع من حساب الموقع + المبلغ الحالي + رصيد الكاشيرة قبل وبعد ---
             elseif ($state['step'] === 'await_site_out_amt') {
                 $amt = (float)$text;
                 if ($amt <= 0) {
@@ -2604,6 +2645,7 @@ if ($subBotId > 0 && $subTokenParam !== '') {
 $isLogged = $isMainLogged || $isSubBotLogged;
 
 $flash = '';
+$cashierCheckResult = null;
 $showAccountsQrModal = false;
 $syriaAccountsData = [];
 
@@ -2656,6 +2698,10 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $b = $targetBotId > 0 ? getBotById($db, $targetBotId) : null;
         if ($b) {
+            if ($isMainLogged && isset($_POST['check_cashier_status'])) {
+                $cashierCheckResult = testCashierConnectionDetailed($b);
+                $cashierCheckResult['bot_name'] = $b['name'];
+            }
             if ($isMainLogged && isset($_POST['save_cashier'])) {
                 $b['cashier_url'] = $_POST['cashier_url']; $b['cashier_user'] = $_POST['cashier_user'];
                 if (!empty($_POST['cashier_pass'])) $b['cashier_pass'] = $_POST['cashier_pass'];
@@ -2970,6 +3016,7 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
         th, td { padding:10px 8px; border-bottom:1px solid var(--border); text-align:right; }
         th { color:var(--muted); font-weight:600; }
         .alert { background:var(--green-bg); border:1px solid var(--green); color:var(--green); padding:12px; border-radius:10px; margin-bottom:14px; font-size:14px; }
+        .alert-err { background:rgba(239,68,68,0.12); border:1px solid var(--red); color:#fca5a5; padding:12px; border-radius:10px; margin-bottom:14px; font-size:14px; }
         .stat-val { font-size:24px; font-weight:800; color:#fff; margin-top:4px; }
         .hint-box { background:#090d16; border:1px solid #1f2937; border-radius:10px; padding:12px; font-size:12.5px; color:var(--muted); line-height:1.7; margin-bottom:14px; }
         .chk-row { display:flex; align-items:center; margin-bottom:10px; font-size:13.5px; color:#e5e7eb; }
@@ -3038,6 +3085,18 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
     <div class="wrap">
         <?php if ($flash) echo "<div class='alert'>{$flash}</div>"; ?>
 
+        <?php if (is_array($cashierCheckResult)): ?>
+            <div class="<?= !empty($cashierCheckResult['ok']) ? 'alert' : 'alert-err' ?>">
+                <b>🔌 فحص الكاشيرة — <?= htmlspecialchars((string)($cashierCheckResult['bot_name'] ?? '')) ?></b><br>
+                حالة الاتصال: <b><?= htmlspecialchars((string)($cashierCheckResult['status_label'] ?? '')) ?></b><br>
+                <?php if (!empty($cashierCheckResult['ok'])): ?>
+                    رصيد الكاشيرة: <code><?= htmlspecialchars((string)($cashierCheckResult['balance'] ?? '')) ?></code>
+                <?php else: ?>
+                    السبب: <code><?= htmlspecialchars((string)($cashierCheckResult['reason'] ?? '')) ?></code>
+                <?php endif; ?>
+            </div>
+        <?php endif; ?>
+
         <?php if ($page === 'bots' && $isMainLogged): ?>
             <div class="card">
                 <h3 style="margin-top:0;">➕ إضافة بوت جديد</h3>
@@ -3061,17 +3120,24 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                 $uCount = count(array_filter($db['users'], fn($u) => $u['bot_id'] == $b['id']));
                 $pCount = count(array_filter($db['transactions'], fn($t) => $t['bot_id'] == $b['id'] && $t['status'] == 'pending'));
             ?>
-                <a href="?page=bot&id=<?= $b['id'] ?>" class="card bot-card">
-                    <div>
-                        <div style="font-weight:700; font-size:16px;"><?= htmlspecialchars($b['name']) ?></div>
-                        <div style="color:var(--muted); font-size:13px; margin:3px 0;">@<?= htmlspecialchars($b['username'] ?: 'bot') ?></div>
-                        <div style="font-size:12px; color:var(--green); margin-top:6px;">● الكاشيرة <?= !empty($b['cashier_user']) ? 'مربوطة' : 'غير مربوطة' ?></div>
+                <div class="card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <a href="?page=bot&id=<?= $b['id'] ?>" style="text-decoration:none; color:inherit; flex:1;">
+                            <div style="font-weight:700; font-size:16px;"><?= htmlspecialchars($b['name']) ?></div>
+                            <div style="color:var(--muted); font-size:13px; margin:3px 0;">@<?= htmlspecialchars($b['username'] ?: 'bot') ?></div>
+                            <div style="font-size:12px; color:var(--green); margin-top:6px;">● الكاشيرة <?= !empty($b['cashier_user']) ? 'مربوطة' : 'غير مربوطة' ?></div>
+                        </a>
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <span class="badge <?= !empty($b['is_active']) ? 'badge-on' : 'badge-off' ?>"><?= !empty($b['is_active']) ? '● شغال' : '● متوقف' ?></span>
+                            <form method="POST" style="margin:0;">
+                                <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                                <button name="check_cashier_status" value="1" class="btn btn-dark btn-sm">🔌 فحص الكاشيرة</button>
+                            </form>
+                            <a href="?page=bot&id=<?= $b['id'] ?>" class="btn btn-sm">إدارة</a>
+                        </div>
                     </div>
-                    <div style="text-align:left;">
-                        <span class="badge <?= !empty($b['is_active']) ? 'badge-on' : 'badge-off' ?>"><?= !empty($b['is_active']) ? '● شغال' : '● متوقف' ?></span>
-                        <div style="color:var(--muted); font-size:13px; margin-top:8px;">👥 <?= $uCount ?> &nbsp; ⏳ <?= $pCount ?></div>
-                    </div>
-                </a>
+                    <div style="color:var(--muted); font-size:12.5px; margin-top:8px;">👥 <?= $uCount ?> &nbsp; ⏳ <?= $pCount ?></div>
+                </div>
             <?php endforeach; ?>
 
         <?php elseif ($page === 'bot' && isset($_GET['id'])):
@@ -3089,8 +3155,9 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                         <div style="color:var(--muted); font-size:13px; margin-top:4px;">@<?= htmlspecialchars($b['username']) ?> • <code style="font-size:11px;"><?= substr($b['token'], 0, 18) ?>...</code></div>
                     </div>
                     <?php if ($isMainLogged): ?>
-                        <form method="POST" style="display:flex; gap:8px;">
+                        <form method="POST" style="display:flex; gap:8px; flex-wrap:wrap;">
                             <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                            <button name="check_cashier_status" value="1" class="btn btn-dark">🔌 فحص الكاشيرة</button>
                             <button name="toggle_bot" class="btn btn-dark"><?= $b['is_active'] ? '⏸ إيقاف' : '▶ تشغيل' ?></button>
                         </form>
                     <?php endif; ?>
@@ -3158,7 +3225,10 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                         </div>
                         <label>نص بجانب كل اسم مستخدم (اختياري)</label><input name="user_suffix" value="<?= htmlspecialchars($b['user_suffix']) ?>" placeholder="_malaak_bot">
                         <label>بروكسي (اختياري لتجاوز Cloudflare)</label><input name="proxy_url" value="<?= htmlspecialchars($b['proxy_url']) ?>" placeholder="http://user:pass@ip:port">
-                        <button name="save_cashier" class="btn">💾 حفظ الكاشيرة</button>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <button name="save_cashier" class="btn">💾 حفظ الكاشيرة</button>
+                            <button name="check_cashier_status" value="1" class="btn btn-dark">🔌 فحص حالة الكاشيرة</button>
+                        </div>
                     </form>
                 </div>
 
