@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: تحريك الأزرار للأعلى/للأسفل + تحديد موضع السطر + تعديل/إضافة الأزرار + تعديل الدين والكاش باك بالأيام + تسريع استقبال وإرسال الأوامر
+ * النسخة الكاملة الشاملة بدون تبسيط أو تلخيص: كافة الميزات والمعلومات + زر المبرمج (تعديل وإخفاء/إظهار) من اللوحة الخارجية + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -280,6 +280,47 @@ function normalizeBot(&$bot) {
     if (!is_array($bot['payment_methods'] ?? null)) {
         $bot['payment_methods'] = [];
     }
+    foreach ($bot['payment_methods'] as &$pm) {
+        if (!array_key_exists('type', $pm) || !in_array($pm['type'], ['both', 'deposit', 'withdraw'], true)) {
+            $pm['type'] = 'both';
+        }
+        if (!array_key_exists('rate_pct', $pm)) {
+            $pm['rate_pct'] = $pm['bonus_pct'] ?? ($pm['fee_pct'] ?? null);
+        }
+        if (!array_key_exists('min_amt', $pm)) {
+            $pm['min_amt'] = 0;
+        }
+        if (!array_key_exists('auto_verify', $pm)) {
+            $pm['auto_verify'] = (($pm['mode'] ?? '') === 'auto') ? 1 : 0;
+        }
+        if (!array_key_exists('verify_mode', $pm) || !in_array($pm['verify_mode'], ['manual', 'shamcash', 'syriatel', 'usdt'], true)) {
+            $m = strtolower((string)($pm['mode'] ?? ''));
+            $p = strtolower((string)($pm['provider'] ?? ''));
+            $n = strtolower((string)($pm['name'] ?? ''));
+            if ($m !== 'auto') {
+                $pm['verify_mode'] = 'manual';
+            } elseif ($p === 'syriatel' || strpos($n, 'syriatel') !== false || strpos($n, 'سيريتيل') !== false) {
+                $pm['verify_mode'] = 'syriatel';
+            } elseif ($p === 'usdt' || strpos($n, 'usdt') !== false) {
+                $pm['verify_mode'] = 'usdt';
+            } else {
+                $pm['verify_mode'] = 'shamcash';
+            }
+        }
+        if (!array_key_exists('api_wallet', $pm)) {
+            $pm['api_wallet'] = $pm['address'] ?? '';
+        }
+        if (!array_key_exists('qr_image', $pm)) {
+            $pm['qr_image'] = $pm['qr_url'] ?? '';
+        }
+        if (!array_key_exists('instructions', $pm)) {
+            $pm['instructions'] = '';
+        }
+        if (!array_key_exists('active', $pm)) {
+            $pm['active'] = 1;
+        }
+    }
+    unset($pm);
 }
 
 function getDefaultDB() {
@@ -489,6 +530,17 @@ function sendMainMenuAndCmd($token, $chatId, $bot, $user, $cmdText, $cmdKb = nul
     $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك"));
     sendMsg($token, $chatId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>\n🆔 ID: <code>{$user['tg_id']}</code>", getUserMainKeyboard($bot, $user));
     sendMsg($token, $chatId, $cmdText, $cmdKb);
+}
+
+function isUserSubscribedToChannel($token, $channelInput, $tgId) {
+    $chVal = trim((string)$channelInput);
+    if ($chVal === '') return true;
+    $chatTarget = $chVal;
+    if (preg_match('/t\.me\/([a-zA-Z0-9_]+)/', $chVal, $m)) $chatTarget = '@' . $m[1];
+    elseif (strpos($chatTarget, '@') !== 0 && !preg_match('/^-?\d+$/', $chatTarget)) $chatTarget = '@' . $chatTarget;
+    $res = tgReq($token, 'getChatMember', ['chat_id' => $chatTarget, 'user_id' => $tgId]);
+    $st = $res['result']['status'] ?? '';
+    return in_array($st, ['creator', 'administrator', 'member', 'restricted'], true);
 }
 
 function generateUuidV4() {
@@ -1251,7 +1303,7 @@ function getAdminMainKeyboard($bot) {
 }
 
 // =========================================================================
-// 4. مستقبل Webhook تلغرام (استجابة سريعة للأوامر)
+// 4. مستقبل Webhook تلغرام
 // =========================================================================
 if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     $botId = (int)$_GET['bot_id'];
@@ -1769,6 +1821,9 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['require_receipt_photo'] = !empty($_POST['require_receipt_photo']) ? 1 : 0;
                 $b['auto_ref_payout'] = !empty($_POST['auto_ref_payout']) ? 1 : 0;
                 $b['daily_report_enabled'] = !empty($_POST['daily_report_enabled']) ? 1 : 0;
+                $b['dev_btn_enabled'] = !empty($_POST['dev_btn_enabled']) ? 1 : 0;
+                $b['dev_btn_name'] = trim($_POST['dev_btn_name'] ?? 'مبرمج بوتات');
+                $b['dev_contact'] = trim($_POST['dev_contact'] ?? '');
                 $b['wheel_enabled'] = !empty($_POST['wheel_enabled']) ? 1 : 0;
                 $b['wheel_min_deposit'] = (float)($_POST['wheel_min_deposit'] ?? 1000);
                 $b['wheel_daily_limit'] = max(1, (int)($_POST['wheel_daily_limit'] ?? 1));
@@ -1805,7 +1860,7 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 unset($ubItem);
 
-                saveDB($db); $flash = "✅ تم حفظ الإعدادات والأزرار والدين والكاش باك بنجاح";
+                saveDB($db); $flash = "✅ تم حفظ الإعدادات والأزرار والدين والكاش باك وزر المبرمج بنجاح";
             } elseif ($isMainLogged && isset($_POST['save_api_key'])) {
                 if (!empty($_POST['api_syria_key'])) $b['api_syria_key'] = trim($_POST['api_syria_key']);
                 $b['auto_approve_syria'] = !empty($_POST['auto_approve_syria']) ? 1 : 0;
@@ -2106,11 +2161,17 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                 <form method="POST">
                     <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
                     <div class="card">
-                        <h3 style="margin-top:0;">⚙️ التشغيل</h3>
+                        <h3 style="margin-top:0;">⚙️ التشغيل وزر المبرمج</h3>
                         <label class="chk-row"><input type="checkbox" name="notify_user_decisions" value="1" <?= !empty($b['notify_user_decisions']) ? 'checked' : '' ?>> إشعارات المستخدمين</label>
                         <label class="chk-row"><input type="checkbox" name="require_receipt_photo" value="1" <?= !empty($b['require_receipt_photo']) ? 'checked' : '' ?>> صورة الإشعار إجبارية</label>
                         <label class="chk-row"><input type="checkbox" name="auto_ref_payout" value="1" <?= !empty($b['auto_ref_payout']) ? 'checked' : '' ?>> توزيع الإحالات تلقائياً</label>
                         <label class="chk-row"><input type="checkbox" name="daily_report_enabled" value="1" <?= !empty($b['daily_report_enabled']) ? 'checked' : '' ?>> التقرير اليومي</label>
+                        <hr style="border-color:var(--border); margin:10px 0;">
+                        <label class="chk-row"><input type="checkbox" name="dev_btn_enabled" value="1" <?= !empty($b['dev_btn_enabled']) ? 'checked' : '' ?>> إظهار زر المبرمج للمستخدمين (إلغاء التحديد لإخفائه)</label>
+                        <div class="grid2">
+                            <div><label>اسم زر المبرمج</label><input name="dev_btn_name" value="<?= htmlspecialchars($b['dev_btn_name'] ?? 'مبرمج بوتات') ?>"></div>
+                            <div><label>تواصل المبرمج (يوزر تلغرام أو واتساب)</label><input name="dev_contact" value="<?= htmlspecialchars($b['dev_contact'] ?? '') ?>" placeholder="@username أو +963..."></div>
+                        </div>
                     </div>
 
                     <div class="card">
@@ -2174,12 +2235,8 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                         <?php foreach ($b['user_buttons'] as $uIdx => $ubItem): ?>
                             <div class="btn-order-row">
                                 <div style="display:flex; gap:4px;">
-                                    <?php if ($uIdx > 0): ?>
-                                        <button name="move_btn_up" value="<?= $uIdx ?>" class="btn btn-dark btn-sm">⬆️</button>
-                                    <?php endif; ?>
-                                    <?php if ($uIdx < ($totalUb - 1)): ?>
-                                        <button name="move_btn_down" value="<?= $uIdx ?>" class="btn btn-dark btn-sm">⬇️</button>
-                                    <?php endif; ?>
+                                    <?php if ($uIdx > 0): ?><button name="move_btn_up" value="<?= $uIdx ?>" class="btn btn-dark btn-sm">⬆️</button><?php endif; ?>
+                                    <?php if ($uIdx < ($totalUb - 1)): ?><button name="move_btn_down" value="<?= $uIdx ?>" class="btn btn-dark btn-sm">⬇️</button><?php endif; ?>
                                 </div>
                                 <input name="ub_label[<?= $uIdx ?>]" value="<?= htmlspecialchars($ubItem['label'] ?? '') ?>" style="flex:1; min-width:140px; margin:0; padding:6px;">
                                 <select name="ub_row[<?= $uIdx ?>]" style="width:125px; margin:0; padding:6px;">
