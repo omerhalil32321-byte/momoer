@@ -107,6 +107,27 @@ class handler(BaseHTTPRequestHandler):
                     return str(data["error"])
             return fallback or f"HTTP {status_code}"
 
+        def parse_main_wallet(data):
+            if not isinstance(data, dict):
+                return None, "NPS"
+            res = data.get("result")
+            if isinstance(res, list):
+                main = next((r for r in res if isinstance(r, dict) and r.get("main")), res[0] if res else None)
+            elif isinstance(res, dict):
+                main = res
+            else:
+                main = data
+            if not isinstance(main, dict):
+                return None, "NPS"
+            bal = main.get("balance")
+            if bal is None:
+                bal = main.get("availableBalance")
+            cur = str(main.get("currencyCode") or main.get("currency") or "NPS")
+            try:
+                return (float(bal) if bal is not None else None), cur
+            except Exception:
+                return None, cur
+
         def open_fresh_session():
             sess = cffi_requests.Session(impersonate="chrome124")
             try:
@@ -213,22 +234,15 @@ class handler(BaseHTTPRequestHandler):
                 notify_cashier_state("⚠️ <b>انقطاع الاتصال بالكاشيرة أثناء تنفيذ طلب</b>")
 
             if endpoint in ("Player/depositToPlayer", "Player/withdrawFromPlayer"):
-                player_id = payload.get("playerId")
+                player_id = str(payload.get("playerId") or "")
                 poll_balances = []
                 for wait_sec in (1.5, 3.0, 5.0):
                     time.sleep(wait_sec)
                     chk = exec_with_session(sess, tok, "Player/getPlayerBalanceById", {"playerId": player_id}, allow_relogin=True)
                     if chk.get("ok") and isinstance(chk.get("data"), dict):
-                        d_chk = chk["data"]
-                        res_obj = d_chk.get("result") if isinstance(d_chk.get("result"), dict) else d_chk
-                        bal_raw = res_obj.get("balance") if isinstance(res_obj, dict) else None
-                        if bal_raw is None:
-                            bal_raw = res_obj.get("availableBalance") if isinstance(res_obj, dict) else None
-                        try:
-                            if bal_raw is not None:
-                                poll_balances.append(float(bal_raw))
-                        except Exception:
-                            pass
+                        p_bal, _ = parse_main_wallet(chk["data"])
+                        if p_bal is not None:
+                            poll_balances.append(p_bal)
                 result["poll_balances"] = poll_balances
         else:
             if was_down and isinstance(SESSION_CACHE.get(cache_key), dict):
@@ -240,6 +254,6 @@ class handler(BaseHTTPRequestHandler):
 
     def _send_json(self, obj):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf8")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.end_headers()
         self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
