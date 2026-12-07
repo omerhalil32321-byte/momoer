@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python + API SYRIA (QR + أرقام/أكواد الكاش + تحقق سريع + صورة QR مع الحساب في البوت)
+ * النسخة الكاملة: TiDB Cloud + جسر Python + عرض الحسابات و QR + تحقق ورفض تلقائي فوري عبر API SYRIA + تقارير الكروبات
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -76,8 +76,6 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'shamcash_confirm_code' => '',
         'auto_approve_syria' => 1,
         'auto_payout_syria' => 0,
-        'shamcash_qr_base64' => '',
-        'shamcash_link_id' => '',
         'site_url' => 'https://www.ichancy300.com',
         'dev_btn_name' => 'مبرمج بوتات',
         'dev_contact' => '',
@@ -122,8 +120,32 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'group_support' => '',
         'admins' => [],
         'payment_methods' => [
-            ['name' => 'سيريتيل كاش', 'address' => '', 'cash_code' => '', 'qr_url' => '', 'type' => 'both', 'mode' => 'manual', 'provider' => 'syriatel', 'bonus_pct' => null, 'fee_pct' => null, 'active' => 1],
-            ['name' => 'شام كاش', 'address' => '', 'cash_code' => '', 'qr_url' => '', 'type' => 'both', 'mode' => 'manual', 'provider' => 'shamcash', 'bonus_pct' => null, 'fee_pct' => null, 'active' => 1]
+            [
+                'name' => 'شام كاش سوري',
+                'address' => '',
+                'type' => 'deposit',
+                'rate_pct' => null,
+                'min_amt' => 0,
+                'auto_verify' => 1,
+                'verify_mode' => 'shamcash',
+                'api_wallet' => '',
+                'qr_image' => '',
+                'instructions' => 'ادخل رقم العملية فقط.',
+                'active' => 1
+            ],
+            [
+                'name' => 'سيريتيل كاش',
+                'address' => '',
+                'type' => 'deposit',
+                'rate_pct' => null,
+                'min_amt' => 0,
+                'auto_verify' => 1,
+                'verify_mode' => 'syriatel',
+                'api_wallet' => '',
+                'qr_image' => '',
+                'instructions' => 'ادخل رقم العملية فقط.',
+                'active' => 1
+            ]
         ]
     ];
 }
@@ -139,18 +161,43 @@ function normalizeBot(&$bot) {
         $bot['payment_methods'] = [];
     }
     foreach ($bot['payment_methods'] as &$pm) {
-        if (!array_key_exists('bonus_pct', $pm)) $pm['bonus_pct'] = null;
-        if (!array_key_exists('fee_pct', $pm)) $pm['fee_pct'] = null;
-        if (!array_key_exists('active', $pm)) $pm['active'] = 1;
-        if (!array_key_exists('type', $pm)) $pm['type'] = 'both';
-        if (!array_key_exists('cash_code', $pm)) $pm['cash_code'] = '';
-        if (!array_key_exists('qr_url', $pm)) $pm['qr_url'] = '';
-        if (!array_key_exists('mode', $pm) || !in_array($pm['mode'], ['auto', 'manual'], true)) $pm['mode'] = 'manual';
-        if (!array_key_exists('provider', $pm) || !in_array($pm['provider'], ['syriatel', 'shamcash', 'usdt'], true)) {
+        if (!array_key_exists('type', $pm) || !in_array($pm['type'], ['both', 'deposit', 'withdraw'], true)) {
+            $pm['type'] = 'both';
+        }
+        if (!array_key_exists('rate_pct', $pm)) {
+            $pm['rate_pct'] = $pm['bonus_pct'] ?? ($pm['fee_pct'] ?? null);
+        }
+        if (!array_key_exists('min_amt', $pm)) {
+            $pm['min_amt'] = 0;
+        }
+        if (!array_key_exists('auto_verify', $pm)) {
+            $pm['auto_verify'] = (($pm['mode'] ?? '') === 'auto') ? 1 : 0;
+        }
+        if (!array_key_exists('verify_mode', $pm) || !in_array($pm['verify_mode'], ['manual', 'shamcash', 'syriatel', 'usdt'], true)) {
+            $m = strtolower((string)($pm['mode'] ?? ''));
+            $p = strtolower((string)($pm['provider'] ?? ''));
             $n = strtolower((string)($pm['name'] ?? ''));
-            if (strpos($n, 'syriatel') !== false || strpos($n, 'سيريتيل') !== false) $pm['provider'] = 'syriatel';
-            elseif (strpos($n, 'usdt') !== false) $pm['provider'] = 'usdt';
-            else $pm['provider'] = 'shamcash';
+            if ($m !== 'auto') {
+                $pm['verify_mode'] = 'manual';
+            } elseif ($p === 'syriatel' || strpos($n, 'syriatel') !== false || strpos($n, 'سيريتيل') !== false) {
+                $pm['verify_mode'] = 'syriatel';
+            } elseif ($p === 'usdt' || strpos($n, 'usdt') !== false) {
+                $pm['verify_mode'] = 'usdt';
+            } else {
+                $pm['verify_mode'] = 'shamcash';
+            }
+        }
+        if (!array_key_exists('api_wallet', $pm)) {
+            $pm['api_wallet'] = $pm['address'] ?? '';
+        }
+        if (!array_key_exists('qr_image', $pm)) {
+            $pm['qr_image'] = $pm['qr_url'] ?? '';
+        }
+        if (!array_key_exists('instructions', $pm)) {
+            $pm['instructions'] = '';
+        }
+        if (!array_key_exists('active', $pm)) {
+            $pm['active'] = 1;
         }
     }
 }
@@ -241,6 +288,35 @@ function sendPhotoMsg($token, $chat_id, $photo, $caption = '', $kb = null) {
     }
     if ($kb) $data['reply_markup'] = $kb;
     return tgReq($token, 'sendPhoto', $data);
+}
+
+function sendMethodCardToUser($token, $chatId, $pm, $caption) {
+    $img = trim((string)($pm['qr_image'] ?? ''));
+    if ($img !== '') {
+        if (preg_match('/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/', $img, $b64m)) {
+            $ext = preg_replace('/[^a-zA-Z0-9]/', '', $b64m[1]) ?: 'png';
+            $tmpFile = sys_get_temp_dir() . "/pm_img_" . md5($img . microtime(true)) . ".{$ext}";
+            file_put_contents($tmpFile, base64_decode($b64m[2]));
+            $chP = curl_init("https://api.telegram.org/bot{$token}/sendPhoto");
+            curl_setopt_array($chP, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => [
+                    'chat_id' => $chatId,
+                    'photo' => new CURLFile($tmpFile),
+                    'caption' => $caption,
+                    'parse_mode' => 'HTML'
+                ]
+            ]);
+            curl_exec($chP);
+            curl_close($chP);
+            @unlink($tmpFile);
+            return;
+        }
+        sendPhotoMsg($token, $chatId, $img, $caption);
+        return;
+    }
+    sendMsg($token, $chatId, $caption);
 }
 
 function editMsg($token, $chat_id, $msg_id, $text, $kb = null) {
@@ -346,6 +422,12 @@ function getApiSyriaAccounts($bot) {
     return [];
 }
 
+function buildQrImageUrl($textPayload) {
+    $p = trim((string)$textPayload);
+    if ($p === '') return '';
+    return "https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=" . urlencode($p);
+}
+
 function isTxWithinAgeLimit($bot, $dtStr) {
     $maxAgeMin = (float)($bot['ref_check_age_min'] ?? 0);
     if ($maxAgeMin <= 0 || empty($dtStr)) return true;
@@ -356,144 +438,118 @@ function isTxWithinAgeLimit($bot, $dtStr) {
 }
 
 /**
- * التحقق التلقائي من عملية واردة مع إعطاء الأولوية لرقم الحساب / كود الكاش المختار لتسريع البحث
+ * التحقق التلقائي من عملية واردة على عنوان/رقم المحفظة المربوط بـ API SYRIA
  */
-function apiSyriaVerifyTransfer($bot, $refNumber, $methodName = '', $providerHint = '', $targetAddress = '', $targetCashCode = '') {
+function apiSyriaVerifyTransfer($bot, $refNumber, $verifyMode = 'shamcash', $apiWallet = '', $recipientAddr = '') {
     $refClean = trim((string)$refNumber);
     if ($refClean === '') {
         return ['verified' => false, 'reason' => 'رقم العملية فارغ'];
     }
 
     $accList = getApiSyriaAccounts($bot);
-    $prov = strtolower(trim($providerHint));
-    if ($prov === '') {
-        $comb = strtolower($methodName . ' ' . $refClean);
-        if (strpos($comb, 'syriatel') !== false || strpos($comb, 'سيريتيل') !== false) $prov = 'syriatel';
-        elseif (strpos($comb, 'usdt') !== false || preg_match('/^(0x)?[a-fA-F0-9]{64}$/', $refClean)) $prov = 'usdt';
-        else $prov = 'shamcash';
+    $mode = strtolower(trim($verifyMode));
+    $walletTarget = trim($apiWallet !== '' ? $apiWallet : $recipientAddr);
+
+    if ($mode === 'usdt') {
+        $net = (strpos($walletTarget, '0x') === 0) ? 'bep20' : 'trc20';
+        $addr = $walletTarget;
+        if ($addr === '') {
+            $wList = $accList['usdt-' . $net] ?? ($accList['usdt-bep20'][0]['address'] ?? '');
+            $addr = is_array($wList) ? ($wList[0]['address'] ?? '') : $wList;
+        }
+        if ($addr === '') {
+            return ['verified' => false, 'reason' => 'عنوان محفظة USDT غير محدد'];
+        }
+        $r = apiSyriaRequest($bot, 'GET', [
+            'resource' => 'usdt',
+            'action'   => 'find_tx',
+            'network'  => $net,
+            'address'  => $addr,
+            'tx'       => $refClean
+        ]);
+        if (!empty($r['ok']) && !empty($r['data']['transactions'][0])) {
+            $txObj = $r['data']['transactions'][0];
+            if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
+                return ['verified' => false, 'reason' => 'العملية أقدم من المدة المسموحة'];
+            }
+            $rawAmt = (float)($txObj['amount'] ?? 0);
+            return [
+                'verified'     => true,
+                'provider'     => 'usdt',
+                'raw_amount'   => $rawAmt,
+                'raw_currency' => 'USDT',
+                'amount'       => convertUsdToBotCurrency($bot, $rawAmt, 'USDT')
+            ];
+        }
+        return ['verified' => false, 'reason' => 'العملية غير واصلة إلى عنوان المحفظة'];
     }
 
-    if ($prov === 'usdt') {
-        foreach (['usdt-bep20' => 'bep20', 'usdt-trc20' => 'trc20'] as $listKey => $net) {
-            $wallets = $accList[$listKey] ?? [];
-            if ($targetAddress !== '') {
-                usort($wallets, function($a, $b) use ($targetAddress) {
-                    $ma = (strcasecmp(trim((string)($a['address'] ?? '')), $targetAddress) === 0) ? 0 : 1;
-                    $mb = (strcasecmp(trim((string)($b['address'] ?? '')), $targetAddress) === 0) ? 0 : 1;
-                    return $ma <=> $mb;
-                });
-            }
-            foreach ($wallets as $w) {
-                $addr = trim((string)($w['address'] ?? ''));
-                if ($addr === '') continue;
-                $r = apiSyriaRequest($bot, 'GET', [
-                    'resource' => 'usdt',
-                    'action'   => 'find_tx',
-                    'network'  => $net,
-                    'address'  => $addr,
-                    'tx'       => $refClean
-                ]);
-                if (!empty($r['ok']) && !empty($r['data']['transactions'][0])) {
-                    $txObj = $r['data']['transactions'][0];
-                    if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
-                        return ['verified' => false, 'reason' => 'العملية أقدم من المدة المسموحة'];
-                    }
-                    $rawAmt = (float)($txObj['amount'] ?? 0);
-                    $botAmt = convertUsdToBotCurrency($bot, $rawAmt, 'USDT');
-                    return [
-                        'verified'     => true,
-                        'provider'     => "usdt_{$net}",
-                        'raw_amount'   => $rawAmt,
-                        'raw_currency' => 'USDT',
-                        'amount'       => $botAmt
-                    ];
-                }
-            }
+    if ($mode === 'syriatel') {
+        $gsm = $walletTarget;
+        if ($gsm === '' && !empty($accList['syriatel'][0])) {
+            $gsm = $accList['syriatel'][0]['cash_code'] ?: ($accList['syriatel'][0]['gsm'] ?? '');
         }
+        if ($gsm === '') {
+            return ['verified' => false, 'reason' => 'رقم أو كود سيريتيل كاش غير محدد'];
+        }
+        $r = apiSyriaRequest($bot, 'GET', [
+            'resource' => 'syriatel',
+            'action'   => 'find_tx',
+            'gsm'      => $gsm,
+            'tx'       => $refClean
+        ]);
+        if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
+            $txObj = $r['data']['transaction'];
+            if (!isTxWithinAgeLimit($bot, $txObj['date'] ?? '')) {
+                return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
+            }
+            $rawAmt = (float)($txObj['amount'] ?? 0);
+            return [
+                'verified'     => true,
+                'provider'     => 'syriatel',
+                'raw_amount'   => $rawAmt,
+                'raw_currency' => 'SYP',
+                'amount'       => $rawAmt
+            ];
+        }
+        return ['verified' => false, 'reason' => 'الحوالة غير واصلة إلى حساب سيريتيل كاش'];
     }
 
-    if ($prov === 'shamcash') {
-        $shamList = $accList['shamcash'] ?? [];
-        if ($targetAddress !== '') {
-            usort($shamList, function($a, $b) use ($targetAddress) {
-                $ma = (strcasecmp(trim((string)($a['account_address'] ?? '')), $targetAddress) === 0) ? 0 : 1;
-                $mb = (strcasecmp(trim((string)($b['account_address'] ?? '')), $targetAddress) === 0) ? 0 : 1;
-                return $ma <=> $mb;
-            });
+    // شام كاش (shamcash)
+    $addr = $walletTarget;
+    if ($addr === '' && !empty($accList['shamcash'][0]['account_address'])) {
+        $addr = $accList['shamcash'][0]['account_address'];
+    }
+    if ($addr === '') {
+        return ['verified' => false, 'reason' => 'عنوان محفظة شام كاش غير محدد'];
+    }
+    $r = apiSyriaRequest($bot, 'GET', [
+        'resource'        => 'shamcash',
+        'action'          => 'find_tx',
+        'account_address' => $addr,
+        'tx'              => $refClean
+    ]);
+    if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
+        $txObj = $r['data']['transaction'];
+        if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
+            return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
         }
-        foreach ($shamList as $sc) {
-            $addr = trim((string)($sc['account_address'] ?? ''));
-            if ($addr === '') continue;
-            $r = apiSyriaRequest($bot, 'GET', [
-                'resource'        => 'shamcash',
-                'action'          => 'find_tx',
-                'account_address' => $addr,
-                'tx'              => $refClean
-            ]);
-            if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
-                $txObj = $r['data']['transaction'];
-                if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) {
-                    return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
-                }
-                $rawAmt = (float)($txObj['amount'] ?? 0);
-                $curr   = strtoupper((string)($txObj['currency'] ?? 'SYP'));
-                $botAmt = convertUsdToBotCurrency($bot, $rawAmt, $curr);
-                return [
-                    'verified'     => true,
-                    'provider'     => 'shamcash',
-                    'raw_amount'   => $rawAmt,
-                    'raw_currency' => $curr,
-                    'amount'       => $botAmt
-                ];
-            }
-        }
+        $rawAmt = (float)($txObj['amount'] ?? 0);
+        $curr   = strtoupper((string)($txObj['currency'] ?? 'SYP'));
+        return [
+            'verified'     => true,
+            'provider'     => 'shamcash',
+            'raw_amount'   => $rawAmt,
+            'raw_currency' => $curr,
+            'amount'       => convertUsdToBotCurrency($bot, $rawAmt, $curr)
+        ];
     }
 
-    if ($prov === 'syriatel') {
-        $syriaList = $accList['syriatel'] ?? [];
-        $pref = trim($targetCashCode !== '' ? $targetCashCode : $targetAddress);
-        if ($pref !== '') {
-            usort($syriaList, function($a, $b) use ($pref) {
-                $aVals = [trim((string)($a['gsm'] ?? '')), trim((string)($a['cash_code'] ?? ''))];
-                $bVals = [trim((string)($b['gsm'] ?? '')), trim((string)($b['cash_code'] ?? ''))];
-                $ma = in_array($pref, $aVals, true) ? 0 : 1;
-                $mb = in_array($pref, $bVals, true) ? 0 : 1;
-                return $ma <=> $mb;
-            });
-        }
-        foreach ($syriaList as $st) {
-            $gsm = trim((string)($st['gsm'] ?? ''));
-            $cc  = trim((string)($st['cash_code'] ?? ''));
-            $lookupId = $cc !== '' ? $cc : $gsm;
-            if ($lookupId === '') continue;
-            $r = apiSyriaRequest($bot, 'GET', [
-                'resource' => 'syriatel',
-                'action'   => 'find_tx',
-                'gsm'      => $lookupId,
-                'tx'       => $refClean
-            ]);
-            if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
-                $txObj = $r['data']['transaction'];
-                if (!isTxWithinAgeLimit($bot, $txObj['date'] ?? '')) {
-                    return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
-                }
-                $rawAmt = (float)($txObj['amount'] ?? 0);
-                return [
-                    'verified'     => true,
-                    'provider'     => 'syriatel',
-                    'raw_amount'   => $rawAmt,
-                    'raw_currency' => 'SYP',
-                    'amount'       => $rawAmt
-                ];
-            }
-        }
-    }
-
-    return ['verified' => false, 'reason' => 'لم يتم العثور على العملية أو لم يتم تأكيدها بعد'];
+    return ['verified' => false, 'reason' => 'الحوالة غير واصلة إلى عنوان شام كاش'];
 }
 
 /**
- * التصريف / التحويل التلقائي الصادر عبر API SYRIA حسب المزوّد (سيريتيل كاش / شام كاش)
+ * التصريف / التحويل التلقائي الصادر عبر API SYRIA (شام كاش أو سيريتيل كاش)
  */
 function apiSyriaAutoPayout($bot, $walletAddress, $botNetAmount, $methodName = '', $providerHint = '', $existingIdempotencyKey = '') {
     $idemKey = $existingIdempotencyKey ?: generateUuidV4();
@@ -507,7 +563,7 @@ function apiSyriaAutoPayout($bot, $walletAddress, $botNetAmount, $methodName = '
 
     if ($prov === 'shamcash' && !empty($accList['shamcash'][0]['account_address'])) {
         $srcAddr = $accList['shamcash'][0]['account_address'];
-        $useUsd  = (strpos(strtolower($methodName), 'usd') !== false);
+        $useUsd  = (strpos(strtolower($methodName), 'usd') !== false || strpos(strtolower($methodName), 'دولار') !== false);
         $sendAmt = $useUsd ? convertBotCurrencyToUsd($bot, $botNetAmount) : (float)$botNetAmount;
         $curr    = $useUsd ? 'USD' : 'SYP';
 
@@ -755,7 +811,6 @@ function processTransactionDecision(&$db, &$bot, &$tx, $act) {
     $txId  = $tx['id'];
     $uKey  = "{$botId}_{$tx['tg_id']}";
     $prov  = $tx['provider'] ?? 'shamcash';
-    $mode  = $tx['mode'] ?? 'manual';
 
     if ($act === 'approve') {
         $tx['status'] = 'approved';
@@ -765,10 +820,10 @@ function processTransactionDecision(&$db, &$bot, &$tx, $act) {
                 $db['users'][$uKey]['deposits_count'] = ($db['users'][$uKey]['deposits_count'] ?? 0) + 1;
             }
             sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة على إيداعك رقم <b>#{$txId}</b> وإضافة <b>" . number_format($tx['net_amount']) . "</b> إلى رصيدك.");
-            sendGroupAlert($db, $bot, $prov === 'usdt' ? 'group_usdt' : 'group_shamcash', "📊 <b>تقرير إيداع مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b> (" . strtoupper($prov) . " / {$mode})\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💰 المبلغ: <b>" . number_format($tx['amount']) . "</b>\n🎁 الصافي المضاف: <b>" . number_format($tx['net_amount']) . "</b>\n🧾 رقم العملية: <code>" . htmlspecialchars($tx['ref_number'] ?? '') . "</code>");
+            sendGroupAlert($db, $bot, $prov === 'usdt' ? 'group_usdt' : 'group_shamcash', "📊 <b>تقرير إيداع مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b>\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💰 المبلغ: <b>" . number_format($tx['amount']) . "</b>\n🎁 الصافي المضاف: <b>" . number_format($tx['net_amount']) . "</b>\n🧾 رقم العملية: <code>" . htmlspecialchars($tx['ref_number'] ?? '') . "</code>");
             return ['ok' => true, 'msg' => "✅ تم قبول الإيداع #{$txId}"];
         } else {
-            if ($mode === 'auto' && !empty($bot['auto_payout_syria']) && !empty($tx['wallet'])) {
+            if (!empty($tx['auto_verify']) && !empty($bot['auto_payout_syria']) && !empty($tx['wallet'])) {
                 if (($tx['payout_status'] ?? '') === 'sent_auto') {
                     return ['ok' => true, 'msg' => "✅ تم صرف السحب #{$txId} مسبقاً"];
                 }
@@ -780,17 +835,17 @@ function processTransactionDecision(&$db, &$bot, &$tx, $act) {
                     $tx['payout_status'] = 'sent_auto';
                     $sentInfo = isset($payRes['sent_amount']) ? fmtSettingVal($payRes['sent_amount']) . " " . ($payRes['currency'] ?? '') : fmtSettingVal($tx['net_amount']);
                     sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة وتحويل مبلغ السحب الصافي <b>{$sentInfo}</b> إلى محفظتك (<code>" . htmlspecialchars($tx['wallet']) . "</code>) تلقائياً.");
-                    sendGroupAlert($db, $bot, 'group_withdraws', "📊 <b>تقرير سحب تلقائي #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b> (" . strtoupper($prov) . ")\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💸 المحوّل: <b>{$sentInfo}</b>\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet']) . "</code>");
+                    sendGroupAlert($db, $bot, 'group_withdraws', "📊 <b>تقرير سحب تلقائي #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b>\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💸 المحوّل: <b>{$sentInfo}</b>\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet']) . "</code>");
                     return ['ok' => true, 'msg' => "✅ تم قبول وصرف السحب #{$txId} تلقائياً"];
                 } else {
                     $tx['payout_status'] = 'uncertain_manual';
                     sendMsg($token, $tx['tg_id'], "✅ تمت الموافقة على طلب السحب رقم <b>#{$txId}</b> وسيتم تأكيد التحويل إلى محفظتك.");
-                    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>تقرير سحب غير مؤكد #{$txId} (بدون تكرار)</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b> (" . strtoupper($prov) . ")\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\nالسبب: " . htmlspecialchars($payRes['error'] ?? '') . "\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet']) . "</code>");
+                    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>تقرير سحب غير مؤكد #{$txId} (بدون تكرار)</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b>\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\nالسبب: " . htmlspecialchars($payRes['error'] ?? '') . "\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet']) . "</code>");
                     return ['ok' => true, 'msg' => "✅ تم قبول السحب #{$txId} (النتيجة غير مؤكدة — بانتظار المراجعة اليدوية)"];
                 }
             }
             sendMsg($token, $tx['tg_id'], "✅ تم تنفيذ طلب السحب رقم <b>#{$txId}</b>.");
-            sendGroupAlert($db, $bot, 'group_withdraws', "📊 <b>تقرير سحب مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b> (" . strtoupper($prov) . " / {$mode})\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💰 الصافي: <b>" . number_format($tx['net_amount']) . "</b>\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet'] ?? '') . "</code>");
+            sendGroupAlert($db, $bot, 'group_withdraws', "📊 <b>تقرير سحب مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($tx['method_name'] ?? '') . "</b>\n👤 {$tx['user_name']} (<code>{$tx['tg_id']}</code>)\n💰 الصافي: <b>" . number_format($tx['net_amount']) . "</b>\n💳 المحفظة: <code>" . htmlspecialchars($tx['wallet'] ?? '') . "</code>");
             return ['ok' => true, 'msg' => "✅ تم قبول السحب #{$txId}"];
         }
     } else {
@@ -959,57 +1014,39 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             exit('OK');
         }
 
-        // اختيار حساب الإيداع مع إرسال صورة QR إن وُجدت وتسريع مطابقة التحويل
+        // اختيار حساب الإيداع مع عرض QR الحساب المستلم والتعليمات
         if (preg_match('/^udep_pm_(\d+)$/', $data, $m)) {
             $pmIdx = (int)$m[1];
             $pm = $bot['payment_methods'][$pmIdx] ?? null;
             if ($pm && !empty($pm['active'])) {
                 $addr = trim((string)($pm['address'] ?? ''));
-                $ccode = trim((string)($pm['cash_code'] ?? ''));
-                $qrUrl = trim((string)($pm['qr_url'] ?? ''));
-                $pmBonus = ($pm['bonus_pct'] !== null && $pm['bonus_pct'] !== '') ? (float)$pm['bonus_pct'] : (float)($bot['deposit_bonus_pct'] ?? 0);
-                $pmMode = $pm['mode'] ?? 'manual';
-                $pmProv = $pm['provider'] ?? 'shamcash';
+                $pmRate = ($pm['rate_pct'] !== null && $pm['rate_pct'] !== '') ? (float)$pm['rate_pct'] : (float)($bot['deposit_bonus_pct'] ?? 0);
+                $autoVerify = !empty($pm['auto_verify']) ? 1 : 0;
+                $verifyMode = $pm['verify_mode'] ?? 'manual';
+                $apiWallet  = trim((string)($pm['api_wallet'] ?? $addr));
+                $pmMinAmt   = (float)($pm['min_amt'] ?? ($bot['min_deposit'] ?? 0));
+                $instr      = trim((string)($pm['instructions'] ?? ''));
 
                 setState($db, $botId, $tgId, 'await_deposit_ref', [
-                    'pm_name'   => $pm['name'],
-                    'pm_bonus'  => $pmBonus,
-                    'pm_mode'   => $pmMode,
-                    'pm_prov'   => $pmProv,
-                    'pm_addr'   => $addr,
-                    'pm_ccode'  => $ccode
+                    'pm_name'     => $pm['name'],
+                    'pm_rate'     => $pmRate,
+                    'auto_verify' => $autoVerify,
+                    'verify_mode' => $verifyMode,
+                    'api_wallet'  => $apiWallet,
+                    'pm_addr'     => $addr,
+                    'pm_min_amt'  => $pmMinAmt
                 ]);
 
-                $modeLabel = ($pmMode === 'auto') ? 'تلقائي (API SYRIA)' : 'يدوي';
-                $cap = "💳 <b>شحن رصيد البوت — {$pm['name']}</b>\n⚙️ النمط: <b>{$modeLabel}</b>";
-                if ($addr !== '') $cap .= "\n📥 الرقم / العنوان: <code>" . htmlspecialchars($addr) . "</code>";
-                if ($ccode !== '') $cap .= "\n🔢 كود الكاش: <code>" . htmlspecialchars($ccode) . "</code>";
-                $cap .= "\n🎁 البونص المطبق: <b>{$pmBonus}%</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nقم بالتحويل ثم أرسل الآن <b>رقم العملية / الحوالة</b>:";
-
-                if ($qrUrl !== '') {
-                    if (preg_match('/^data:image\/[a-zA-Z]+;base64,(.+)$/', $qrUrl, $b64m)) {
-                        $tmpFile = sys_get_temp_dir() . "/qr_{$botId}_{$tgId}_{$pmIdx}.png";
-                        file_put_contents($tmpFile, base64_decode($b64m[1]));
-                        $chP = curl_init("https://api.telegram.org/bot{$token}/sendPhoto");
-                        curl_setopt_array($chP, [
-                            CURLOPT_RETURNTRANSFER => true,
-                            CURLOPT_POST => true,
-                            CURLOPT_POSTFIELDS => [
-                                'chat_id' => $chatId,
-                                'photo' => new CURLFile($tmpFile),
-                                'caption' => $cap,
-                                'parse_mode' => 'HTML'
-                            ]
-                        ]);
-                        curl_exec($chP);
-                        curl_close($chP);
-                        @unlink($tmpFile);
-                    } else {
-                        sendPhotoMsg($token, $chatId, $qrUrl, $cap);
-                    }
+                $cap = "💳 <b>{$pm['name']}</b>";
+                if ($addr !== '') $cap .= "\n📥 رقم / عنوان الاستلام:\n<code>" . htmlspecialchars($addr) . "</code>";
+                $cap .= "\n🎁 البونص: <b>{$pmRate}%</b> • 💵 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>";
+                if ($instr !== '') {
+                    $cap .= "\n📌 " . htmlspecialchars($instr);
                 } else {
-                    sendMsg($token, $chatId, $cap);
+                    $cap .= "\nأرسل الآن <b>رقم العملية</b>:";
                 }
+
+                sendMethodCardToUser($token, $chatId, $pm, $cap);
             }
             tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
@@ -1020,18 +1057,22 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             if ($pm && !empty($pm['active'])) {
                 $st = getState($db, $botId, $tgId);
                 $amt = (float)($st['temp']['amt'] ?? 0);
-                $pmFee = ($pm['fee_pct'] !== null && $pm['fee_pct'] !== '') ? (float)$pm['fee_pct'] : (float)($bot['withdraw_fee_pct'] ?? 0);
-                $pmMode = $pm['mode'] ?? 'manual';
-                $pmProv = $pm['provider'] ?? 'shamcash';
+                $pmFee = ($pm['rate_pct'] !== null && $pm['rate_pct'] !== '') ? (float)$pm['rate_pct'] : (float)($bot['withdraw_fee_pct'] ?? 0);
+                $autoVerify = !empty($pm['auto_verify']) ? 1 : 0;
+                $verifyMode = $pm['verify_mode'] ?? 'manual';
+                $instr      = trim((string)($pm['instructions'] ?? ''));
+
                 setState($db, $botId, $tgId, 'await_withdraw_wallet', [
-                    'amt'     => $amt,
-                    'pm_name' => $pm['name'],
-                    'pm_fee'  => $pmFee,
-                    'pm_mode' => $pmMode,
-                    'pm_prov' => $pmProv
+                    'amt'         => $amt,
+                    'pm_name'     => $pm['name'],
+                    'pm_fee'      => $pmFee,
+                    'auto_verify' => $autoVerify,
+                    'verify_mode' => $verifyMode
                 ]);
-                $modeLabel = ($pmMode === 'auto') ? 'تلقائي' : 'يدوي';
-                sendMsg($token, $chatId, "📤 <b>سحب رصيد البوت — {$pm['name']}</b>\n⚙️ النمط: <b>{$modeLabel}</b> • العمولة: <b>{$pmFee}%</b>\n\nأرسل الآن رقم المحفظة / الحساب لاستلام السحب:");
+                $txtW = "📤 <b>سحب عبر {$pm['name']}</b>\n💸 العمولة: <b>{$pmFee}%</b>";
+                if ($instr !== '') $txtW .= "\n📌 " . htmlspecialchars($instr);
+                $txtW .= "\n\nأرسل الآن رقم المحفظة / الحساب لاستلام السحب:";
+                sendMsg($token, $chatId, $txtW);
             }
             tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
@@ -1164,16 +1205,16 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             $depMethods = [];
             foreach ($bot['payment_methods'] ?? [] as $idx => $pm) {
                 if (!empty($pm['active']) && ($pm['type'] ?? 'both') !== 'withdraw') {
-                    $modeBadge = (($pm['mode'] ?? 'manual') === 'auto') ? '⚡' : '✋';
+                    $modeBadge = !empty($pm['auto_verify']) ? '⚡' : '✋';
                     $depMethods[] = [['text' => "{$modeBadge} " . $pm['name'], 'callback_data' => "udep_pm_{$idx}"]];
                 }
             }
             if (!empty($depMethods)) {
                 $depMethods[] = [['text' => '🔙 رجوع', 'callback_data' => 'u_home']];
-                editMsg($token, $chatId, $msgId, "💰 <b>شحن رصيد البوت</b>\nأقل مبلغ شحن: <b>" . fmtSettingVal($bot['min_deposit'] ?? 0) . "</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nاختر الحساب / الطريقة أولاً لعرض QR والرقم:", ['inline_keyboard' => $depMethods]);
+                editMsg($token, $chatId, $msgId, "💰 <b>شحن رصيد البوت</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nاختر طريقة الشحن لعرض QR الحساب المستلم:", ['inline_keyboard' => $depMethods]);
             } else {
-                setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => 'شحن عام', 'pm_bonus' => (float)($bot['deposit_bonus_pct'] ?? 0), 'pm_mode' => 'manual', 'pm_prov' => 'shamcash']);
-                sendMsg($token, $chatId, "💰 <b>شحن رصيد البوت</b>\n\nأرسل الآن <b>رقم العملية / الحوالة</b>:");
+                setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => 'شحن عام', 'pm_rate' => (float)($bot['deposit_bonus_pct'] ?? 0), 'auto_verify' => 0, 'verify_mode' => 'manual', 'api_wallet' => '', 'pm_addr' => '', 'pm_min_amt' => 0]);
+                sendMsg($token, $chatId, "💰 <b>شحن رصيد البوت</b>\n\nأرسل الآن <b>رقم العملية</b>:");
             }
         }
         elseif ($data === 'u_withdraw') {
@@ -1271,50 +1312,20 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $txt = "{$title}\n\n";
                 foreach ($bot['payment_methods'] as $pm) {
                     $st = !empty($pm['active']) ? '🟢' : '🔴';
-                    $md = (($pm['mode'] ?? 'manual') === 'auto') ? 'تلقائي' : 'يدوي';
-                    $pr = strtoupper($pm['provider'] ?? 'shamcash');
-                    $ccTxt = !empty($pm['cash_code']) ? " | كود: <code>{$pm['cash_code']}</code>" : "";
-                    $qrTxt = !empty($pm['qr_url']) ? " | QR ✅" : "";
-                    $txt .= "{$st} <b>{$pm['name']}</b> [{$pr} • {$md}] (<code>{$pm['address']}</code>){$ccTxt}{$qrTxt}\n";
+                    $vm = strtoupper($pm['verify_mode'] ?? 'manual');
+                    $av = !empty($pm['auto_verify']) ? "تلقائي ({$vm})" : "يدوي";
+                    $txt .= "{$st} <b>{$pm['name']}</b> [{$av}] • <code>{$pm['address']}</code>\n";
                 }
                 $kb = ['inline_keyboard' => [
-                    [['text' => '➕ إضافة حساب جديد', 'callback_data' => 'a_add_pm_' . ($isDep ? 'deposit' : 'withdraw')], ['text' => '📷 جلب QR شام كاش', 'callback_data' => 'a_fetch_sham_qr']],
+                    [['text' => '➕ إضافة طريقة جديدة', 'callback_data' => 'a_add_pm_' . ($isDep ? 'deposit' : 'withdraw')]],
                     [['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]
                 ]];
                 editMsg($token, $chatId, $msgId, $txt, $kb);
             }
-            elseif ($data === 'a_fetch_sham_qr') {
-                $qrRes = apiSyriaRequest($bot, 'POST', ['resource' => 'shamcash', 'action' => 'link'], [], true);
-                if (!empty($qrRes['ok']) && !empty($qrRes['data']['qr_png_base64'])) {
-                    $b64 = $qrRes['data']['qr_png_base64'];
-                    $lid = $qrRes['data']['link_id'] ?? '';
-                    $bot['shamcash_qr_base64'] = $b64;
-                    $bot['shamcash_link_id'] = $lid;
-                    saveDB($db);
-                    $tmpFile = sys_get_temp_dir() . "/admin_qr_{$botId}.png";
-                    file_put_contents($tmpFile, base64_decode($b64));
-                    $chP = curl_init("https://api.telegram.org/bot{$token}/sendPhoto");
-                    curl_setopt_array($chP, [
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_POST => true,
-                        CURLOPT_POSTFIELDS => [
-                            'chat_id' => $chatId,
-                            'photo' => new CURLFile($tmpFile),
-                            'caption' => "📷 <b>QR ربط شام كاش</b>\nLink ID: <code>" . htmlspecialchars($lid) . "</code>",
-                            'parse_mode' => 'HTML'
-                        ]
-                    ]);
-                    curl_exec($chP);
-                    curl_close($chP);
-                    @unlink($tmpFile);
-                } else {
-                    sendMsg($token, $chatId, "❌ تعذر جلب QR: " . htmlspecialchars($qrRes['error'] ?? 'تأكد من مفتاح API SYRIA'));
-                }
-            }
             elseif ($data === 'a_add_pm_deposit' || $data === 'a_add_pm_withdraw') {
                 $pmType = ($data === 'a_add_pm_deposit') ? 'deposit' : 'withdraw';
                 setState($db, $botId, $tgId, 'await_admin_pm_name', ['type' => $pmType]);
-                sendMsg($token, $chatId, "✏️ أرسل اسم الحساب / الطريقة الجديدة (مثال: سيريتيل كاش أو شام كاش):");
+                sendMsg($token, $chatId, "✏️ أرسل اسم الطريقة (مثال: شام كاش سوري أو سيريتيل كاش):");
             }
             elseif ($data === 'a_toggle_bot') {
                 $bot['is_active'] = empty($bot['is_active']) ? 1 : 0;
@@ -1446,78 +1457,34 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             elseif ($state['step'] === 'await_admin_pm_name' && $isAdmin($tgId)) {
                 setState($db, $botId, $tgId, 'await_admin_pm_addr', ['type' => $state['temp']['type'], 'name' => $text]);
-                sendMsg($token, $chatId, "📥 أرسل رقم / عنوان المحفظة أو الحساب:");
+                sendMsg($token, $chatId, "📥 أرسل رقم / عنوان الاستلام للزبون:");
             }
             elseif ($state['step'] === 'await_admin_pm_addr' && $isAdmin($tgId)) {
-                setState($db, $botId, $tgId, 'await_admin_pm_ccode', ['type' => $state['temp']['type'], 'name' => $state['temp']['name'], 'address' => $text]);
-                sendMsg($token, $chatId, "🔢 أرسل كود الكاش (إن وُجد لسيريتيل كاش) أو أرسل <code>0</code> لتخطيه:");
-            }
-            elseif ($state['step'] === 'await_admin_pm_ccode' && $isAdmin($tgId)) {
-                $cc = ($text === '0' || $text === '-') ? '' : $text;
-                setState($db, $botId, $tgId, 'await_admin_pm_qr', [
+                setState($db, $botId, $tgId, 'await_admin_pm_wallet', [
                     'type' => $state['temp']['type'],
                     'name' => $state['temp']['name'],
-                    'address' => $state['temp']['address'],
-                    'cash_code' => $cc
+                    'address' => $text
                 ]);
-                sendMsg($token, $chatId, "📷 أرسل رابط صورة QR لهذا الحساب أو أرسل <code>0</code> لتخطيه:");
+                sendMsg($token, $chatId, "🏦 أرسل عنوان المحفظة أو رقم/كود الحساب المربوط في API SYRIA (أو أرسل <code>0</code> لنسخ العنوان السابق):");
             }
-            elseif ($state['step'] === 'await_admin_pm_qr' && $isAdmin($tgId)) {
-                $qr = ($text === '0' || $text === '-') ? '' : $text;
-                setState($db, $botId, $tgId, 'await_admin_pm_prov', [
-                    'type' => $state['temp']['type'],
-                    'name' => $state['temp']['name'],
-                    'address' => $state['temp']['address'],
-                    'cash_code' => $state['temp']['cash_code'],
-                    'qr_url' => $qr
-                ]);
-                sendMsg($token, $chatId, "🏦 اختر المزوّد بإرسال رقم:\n1 — سيريتيل كاش\n2 — شام كاش\n3 — USDT");
-            }
-            elseif ($state['step'] === 'await_admin_pm_prov' && $isAdmin($tgId)) {
-                $provMap = ['1' => 'syriatel', '2' => 'shamcash', '3' => 'usdt'];
-                $prov = $provMap[trim($text)] ?? 'shamcash';
-                setState($db, $botId, $tgId, 'await_admin_pm_mode', [
-                    'type' => $state['temp']['type'],
-                    'name' => $state['temp']['name'],
-                    'address' => $state['temp']['address'],
-                    'cash_code' => $state['temp']['cash_code'] ?? '',
-                    'qr_url' => $state['temp']['qr_url'] ?? '',
-                    'provider' => $prov
-                ]);
-                sendMsg($token, $chatId, "⚙️ اختر طريقة التنفيذ بإرسال رقم:\n1 — تلقائي (API SYRIA)\n2 — يدوي");
-            }
-            elseif ($state['step'] === 'await_admin_pm_mode' && $isAdmin($tgId)) {
-                $mode = (trim($text) === '1') ? 'auto' : 'manual';
-                setState($db, $botId, $tgId, 'await_admin_pm_rate', [
-                    'type' => $state['temp']['type'],
-                    'name' => $state['temp']['name'],
-                    'address' => $state['temp']['address'],
-                    'cash_code' => $state['temp']['cash_code'] ?? '',
-                    'qr_url' => $state['temp']['qr_url'] ?? '',
-                    'provider' => $state['temp']['provider'],
-                    'mode' => $mode
-                ]);
-                $rateHint = ($state['temp']['type'] === 'deposit') ? "أرسل نسبة البونص % لهذا الحساب (مثال: 20 أو 0):" : "أرسل نسبة العمولة % لهذا الحساب (مثال: 10 أو 0):";
-                sendMsg($token, $chatId, "📊 {$rateHint}");
-            }
-            elseif ($state['step'] === 'await_admin_pm_rate' && $isAdmin($tgId)) {
-                $rateVal = is_numeric($text) ? (float)$text : 0;
-                $pmType = $state['temp']['type'];
+            elseif ($state['step'] === 'await_admin_pm_wallet' && $isAdmin($tgId)) {
+                $w = ($text === '0') ? $state['temp']['address'] : $text;
                 $bot['payment_methods'][] = [
                     'name' => $state['temp']['name'],
                     'address' => $state['temp']['address'],
-                    'cash_code' => $state['temp']['cash_code'] ?? '',
-                    'qr_url' => $state['temp']['qr_url'] ?? '',
-                    'type' => $pmType,
-                    'provider' => $state['temp']['provider'] ?? 'shamcash',
-                    'mode' => $state['temp']['mode'] ?? 'manual',
-                    'bonus_pct' => ($pmType === 'deposit') ? $rateVal : null,
-                    'fee_pct' => ($pmType === 'withdraw') ? $rateVal : null,
+                    'type' => $state['temp']['type'],
+                    'rate_pct' => null,
+                    'min_amt' => 0,
+                    'auto_verify' => 1,
+                    'verify_mode' => (strpos(strtolower($state['temp']['name']), 'سيريتيل') !== false || strpos(strtolower($state['temp']['name']), 'syriatel') !== false) ? 'syriatel' : 'shamcash',
+                    'api_wallet' => $w,
+                    'qr_image' => buildQrImageUrl($state['temp']['address']),
+                    'instructions' => 'ادخل رقم العملية فقط.',
                     'active' => 1
                 ];
                 setState($db, $botId, $tgId, '');
                 saveDB($db);
-                sendMsg($token, $chatId, "✅ تم إضافة الحساب (<b>" . htmlspecialchars($state['temp']['name']) . "</b>) بنجاح مع بياناته و QR.", getAdminMainKeyboard($bot));
+                sendMsg($token, $chatId, "✅ تم إضافة الطريقة (<b>" . htmlspecialchars($state['temp']['name']) . "</b>) وتوليد QR الحساب المستلم.", getAdminMainKeyboard($bot));
             }
             elseif ($state['step'] === 'await_admin_broadcast' && $isAdmin($tgId)) {
                 setState($db, $botId, $tgId, '');
@@ -1653,71 +1620,111 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     sendMsg($token, $targetId, "🎁 وصلك إهداء بقيمة <b>" . fmtSettingVal($netToTarget) . "</b> من المستخدم <code>{$tgId}</code>!");
                 }
             }
-            // --- الإيداع مع منع تكرار رقم العملية + التحقق السريع عبر الحساب/الكود المختار ---
+            // --- الإيداع: تحقق تلقائي على عنوان المحفظة المربوطة + رفض تلقائي فوري إذا العملية غير واصلة ---
             elseif ($state['step'] === 'await_deposit_ref') {
-                if (isDuplicateTxRef($db, $botId, $text)) {
-                    sendMsg($token, $chatId, "❌ رقم العملية / الحوالة هذا مستخدم مسبقاً ولا يمكن قبوله مرة أخرى! أرسل رقم عملية جديد:");
-                } else {
-                    $pmName  = $state['temp']['pm_name'] ?? 'شحن';
-                    $pmBonus = $state['temp']['pm_bonus'] ?? null;
-                    $pmMode  = $state['temp']['pm_mode'] ?? 'manual';
-                    $pmProv  = $state['temp']['pm_prov'] ?? 'shamcash';
-                    $pmAddr  = $state['temp']['pm_addr'] ?? '';
-                    $pmCcode = $state['temp']['pm_ccode'] ?? '';
+                $refClean   = trim($text);
+                $pmName     = $state['temp']['pm_name'] ?? 'شحن';
+                $pmRate     = $state['temp']['pm_rate'] ?? null;
+                $autoVerify = !empty($state['temp']['auto_verify']) ? 1 : 0;
+                $verifyMode = $state['temp']['verify_mode'] ?? 'manual';
+                $apiWallet  = $state['temp']['api_wallet'] ?? '';
+                $pmAddr     = $state['temp']['pm_addr'] ?? '';
+                $pmMinAmt   = (float)($state['temp']['pm_min_amt'] ?? ($bot['min_deposit'] ?? 0));
 
-                    if ($pmMode === 'auto' && !empty($bot['auto_approve_syria']) && !empty($bot['api_syria_key'])) {
-                        $chk = apiSyriaVerifyTransfer($bot, $text, $pmName, $pmProv, $pmAddr, $pmCcode);
-                        if (!empty($chk['verified'])) {
-                            $amt = (float)$chk['amount'];
-                            $minDep = (float)($bot['min_deposit'] ?? 0);
-                            if ($amt < $minDep) {
-                                sendMsg($token, $chatId, "❌ مبلغ الحوالة (" . fmtSettingVal($amt) . ") أقل من الحد الأدنى للشحن (" . fmtSettingVal($minDep) . ").");
-                                setState($db, $botId, $tgId, '');
-                                exit('OK');
-                            }
-                            $isFirstDep = empty($user['deposits_count']);
-                            if ($isFirstDep) {
-                                $bonusPct = (float)($bot['first_deposit_bonus_pct'] ?? 0);
-                            } elseif ($pmBonus !== null && $pmBonus !== '') {
-                                $bonusPct = (float)$pmBonus;
-                            } else {
-                                $bonusPct = (float)($bot['deposit_bonus_pct'] ?? 0);
-                            }
-                            $net = $amt + ($amt * ($bonusPct / 100));
+                if (isDuplicateTxRef($db, $botId, $refClean)) {
+                    if ($autoVerify && $verifyMode !== 'manual' && !empty($bot['auto_approve_syria']) && !empty($bot['api_syria_key'])) {
+                        $txId = $db['next_tx_id']++;
+                        $db['transactions'][] = [
+                            'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
+                            'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode,
+                            'auto_verify' => 1, 'amount' => 0, 'net_amount' => 0, 'bonus_pct' => 0,
+                            'ref_number' => $refClean, 'status' => 'rejected', 'reason' => 'duplicate', 'date' => date('Y-m-d H:i')
+                        ];
+                        setState($db, $botId, $tgId, '');
+                        saveDB($db);
+                        sendMsg($token, $chatId, "❌ تم رفض الطلب تلقائياً (#{$txId}): رقم العملية <code>" . htmlspecialchars($refClean) . "</code> مكرر ومستخدم مسبقاً.", getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_alerts', "🚫 <b>رفض تلقائي فوري #{$txId} (رقم مكرر)</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🧾 رقم العملية: <code>" . htmlspecialchars($refClean) . "</code>");
+                    } else {
+                        sendMsg($token, $chatId, "❌ رقم العملية هذا مستخدم مسبقاً! أرسل رقم عملية جديد:");
+                    }
+                } elseif ($autoVerify && $verifyMode !== 'manual' && !empty($bot['auto_approve_syria']) && !empty($bot['api_syria_key'])) {
+                    $chk = apiSyriaVerifyTransfer($bot, $refClean, $verifyMode, $apiWallet, $pmAddr);
+                    if (!empty($chk['verified'])) {
+                        $amt = (float)$chk['amount'];
+                        if ($amt < $pmMinAmt) {
                             $txId = $db['next_tx_id']++;
-                            $db['deposit_refs'][] = "{$botId}_" . strtolower(trim($text));
-                            $user['balance'] += $net;
-                            $user['deposits_count'] = ($user['deposits_count'] ?? 0) + 1;
+                            $db['deposit_refs'][] = "{$botId}_" . strtolower($refClean);
                             $db['transactions'][] = [
                                 'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-                                'type' => 'deposit', 'method_name' => $pmName, 'provider' => $pmProv, 'mode' => 'auto',
-                                'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct,
-                                'ref_number' => trim($text), 'status' => 'approved', 'auto' => 1, 'date' => date('Y-m-d H:i')
+                                'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode,
+                                'auto_verify' => 1, 'amount' => $amt, 'net_amount' => 0, 'bonus_pct' => 0,
+                                'ref_number' => $refClean, 'status' => 'rejected', 'reason' => 'below_min', 'date' => date('Y-m-d H:i')
                             ];
                             setState($db, $botId, $tgId, '');
                             saveDB($db);
-                            $convNote = !empty($chk['raw_currency']) ? "\n💱 العملة الأصلية: <code>" . fmtSettingVal($chk['raw_amount']) . " " . htmlspecialchars($chk['raw_currency']) . "</code>" : "";
-                            sendMsg($token, $chatId, "✅ تم التحقق وقبول الحوالة تلقائياً (#{$txId})!{$convNote}\n💵 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: <b>{$bonusPct}%</b>\n💰 المضاف لرصيدك: <b>" . number_format($net) . "</b>", getUserMainKeyboard($bot));
-                            sendGroupAlert($db, $bot, $pmProv === 'usdt' ? 'group_usdt' : 'group_shamcash', "📊 <b>تقرير إيداع تلقائي مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b> (" . strtoupper($pmProv) . ")\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 الصافي المضاف: <b>" . number_format($net) . "</b>\n🧾 رقم العملية: <code>" . htmlspecialchars($text) . "</code>");
+                            sendMsg($token, $chatId, "❌ تم رفض الطلب تلقائياً (#{$txId}): المبلغ (" . fmtSettingVal($amt) . ") أقل من الحد الأدنى (" . fmtSettingVal($pmMinAmt) . ").", getUserMainKeyboard($bot));
+                            sendGroupAlert($db, $bot, 'group_alerts', "🚫 <b>رفض تلقائي فوري #{$txId} (أقل من الحد الأدنى)</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: " . fmtSettingVal($amt) . "\n🧾 رقم العملية: <code>" . htmlspecialchars($refClean) . "</code>");
                             exit('OK');
                         }
-                    }
 
+                        $isFirstDep = empty($user['deposits_count']);
+                        if ($isFirstDep) {
+                            $bonusPct = (float)($bot['first_deposit_bonus_pct'] ?? 0);
+                        } elseif ($pmRate !== null && $pmRate !== '') {
+                            $bonusPct = (float)$pmRate;
+                        } else {
+                            $bonusPct = (float)($bot['deposit_bonus_pct'] ?? 0);
+                        }
+                        $net = $amt + ($amt * ($bonusPct / 100));
+                        $txId = $db['next_tx_id']++;
+                        $db['deposit_refs'][] = "{$botId}_" . strtolower($refClean);
+                        $user['balance'] += $net;
+                        $user['deposits_count'] = ($user['deposits_count'] ?? 0) + 1;
+                        $db['transactions'][] = [
+                            'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
+                            'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode,
+                            'auto_verify' => 1, 'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct,
+                            'ref_number' => $refClean, 'status' => 'approved', 'auto' => 1, 'date' => date('Y-m-d H:i')
+                        ];
+                        setState($db, $botId, $tgId, '');
+                        saveDB($db);
+                        $convNote = !empty($chk['raw_currency']) ? "\n💱 التحويل: <code>" . fmtSettingVal($chk['raw_amount']) . " " . htmlspecialchars($chk['raw_currency']) . " → " . fmtSettingVal($amt) . "</code>" : "";
+                        sendMsg($token, $chatId, "✅ تم التحقق وقبول الحوالة تلقائياً (#{$txId})!{$convNote}\n💵 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: <b>{$bonusPct}%</b>\n💰 المضاف لرصيدك: <b>" . number_format($net) . "</b>", getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, $verifyMode === 'usdt' ? 'group_usdt' : 'group_shamcash', "📊 <b>تقرير إيداع تلقائي مقبول #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 الصافي المضاف: <b>" . number_format($net) . "</b>\n🧾 رقم العملية: <code>" . htmlspecialchars($refClean) . "</code>");
+                        exit('OK');
+                    } else {
+                        // العملية غير واصلة إلى الحساب -> رفض فوري تلقائي
+                        $txId = $db['next_tx_id']++;
+                        $reasonTxt = $chk['reason'] ?? 'العملية غير واصلة';
+                        $db['transactions'][] = [
+                            'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
+                            'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode,
+                            'auto_verify' => 1, 'amount' => 0, 'net_amount' => 0, 'bonus_pct' => 0,
+                            'ref_number' => $refClean, 'status' => 'rejected', 'reason' => $reasonTxt, 'date' => date('Y-m-d H:i')
+                        ];
+                        setState($db, $botId, $tgId, '');
+                        saveDB($db);
+                        sendMsg($token, $chatId, "❌ تم رفض طلب الشحن تلقائياً (#{$txId}): العملية <code>" . htmlspecialchars($refClean) . "</code> غير واصلة إلى حساب الاستلام.", getUserMainKeyboard($bot));
+                        sendGroupAlert($db, $bot, 'group_alerts', "🚫 <b>رفض تلقائي فوري #{$txId} (العملية غير واصلة)</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🧾 رقم العملية: <code>" . htmlspecialchars($refClean) . "</code>\nالسبب: " . htmlspecialchars($reasonTxt));
+                        exit('OK');
+                    }
+                } else {
                     setState($db, $botId, $tgId, 'await_deposit_amt', [
-                        'ref'      => trim($text),
-                        'pm_name'  => $pmName,
-                        'pm_bonus' => $pmBonus,
-                        'pm_mode'  => $pmMode,
-                        'pm_prov'  => $pmProv
+                        'ref'         => $refClean,
+                        'pm_name'     => $pmName,
+                        'pm_rate'     => $pmRate,
+                        'auto_verify' => $autoVerify,
+                        'verify_mode' => $verifyMode,
+                        'pm_min_amt'  => $pmMinAmt
                     ]);
                     sendMsg($token, $chatId, "💵 أرسل المبلغ الذي قمت بتحويله:");
                 }
             }
             elseif ($state['step'] === 'await_deposit_amt') {
                 $amt = (float)$text;
-                $minDep = (float)($bot['min_deposit'] ?? 0);
-                if ($amt <= 0 || $amt < $minDep) {
-                    sendMsg($token, $chatId, "❌ المبلغ أقل من الحد الأدنى للشحن (" . fmtSettingVal($minDep) . "). أرسل مبلغاً صحيحاً:");
+                $pmMinAmt = (float)($state['temp']['pm_min_amt'] ?? ($bot['min_deposit'] ?? 0));
+                if ($amt <= 0 || $amt < $pmMinAmt) {
+                    sendMsg($token, $chatId, "❌ المبلغ أقل من الحد الأدنى (" . fmtSettingVal($pmMinAmt) . "). أرسل مبلغاً صحيحاً:");
                 } else {
                     $ref = $state['temp']['ref'];
                     if (isDuplicateTxRef($db, $botId, $ref)) {
@@ -1725,14 +1732,15 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                         sendMsg($token, $chatId, "❌ رقم العملية هذا مستخدم مسبقاً!", getUserMainKeyboard($bot));
                         exit('OK');
                     }
-                    $pmName = $state['temp']['pm_name'] ?? 'شحن';
-                    $pmMode = $state['temp']['pm_mode'] ?? 'manual';
-                    $pmProv = $state['temp']['pm_prov'] ?? 'shamcash';
+                    $pmName     = $state['temp']['pm_name'] ?? 'شحن';
+                    $pmRate     = $state['temp']['pm_rate'] ?? null;
+                    $autoVerify = !empty($state['temp']['auto_verify']) ? 1 : 0;
+                    $verifyMode = $state['temp']['verify_mode'] ?? 'manual';
                     $isFirstDep = empty($user['deposits_count']);
                     if ($isFirstDep) {
                         $bonusPct = (float)($bot['first_deposit_bonus_pct'] ?? 0);
-                    } elseif (isset($state['temp']['pm_bonus']) && $state['temp']['pm_bonus'] !== null && $state['temp']['pm_bonus'] !== '') {
-                        $bonusPct = (float)$state['temp']['pm_bonus'];
+                    } elseif ($pmRate !== null && $pmRate !== '') {
+                        $bonusPct = (float)$pmRate;
                     } else {
                         $bonusPct = (float)($bot['deposit_bonus_pct'] ?? 0);
                     }
@@ -1741,16 +1749,16 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $db['deposit_refs'][] = "{$botId}_" . strtolower($ref);
                     $db['transactions'][] = [
                         'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-                        'type' => 'deposit', 'method_name' => $pmName, 'provider' => $pmProv, 'mode' => $pmMode,
-                        'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct,
+                        'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode,
+                        'auto_verify' => $autoVerify, 'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct,
                         'ref_number' => $ref, 'status' => 'pending', 'date' => date('Y-m-d H:i')
                     ];
                     setState($db, $botId, $tgId, '');
                     sendMsg($token, $chatId, "⏳ تم إرسال طلب الإيداع رقم <b>#{$txId}</b> للمراجعة (البونص المطبق: <b>{$bonusPct}%</b>).", getUserMainKeyboard($bot));
 
                     $kb = ['inline_keyboard' => [[['text' => '✅ قبول', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض', 'callback_data' => "reject_tx_{$txId}"]]]];
-                    $alertBody = "📥 <b>طلب إيداع #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b> (" . strtoupper($pmProv) . " / {$pmMode})\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: {$bonusPct}%\n🧾 رقم العملية: <code>{$ref}</code>";
-                    sendGroupAlert($db, $bot, $pmProv === 'usdt' ? 'group_usdt' : 'group_shamcash', $alertBody, $kb);
+                    $alertBody = "📥 <b>طلب إيداع #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 المبلغ: <b>" . number_format($amt) . "</b>\n🎁 البونص: {$bonusPct}%\n🧾 رقم العملية: <code>{$ref}</code>";
+                    sendGroupAlert($db, $bot, $verifyMode === 'usdt' ? 'group_usdt' : 'group_shamcash', $alertBody, $kb);
                 }
             }
             elseif ($state['step'] === 'await_withdraw_amount') {
@@ -1762,20 +1770,20 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $witMethods = [];
                     foreach ($bot['payment_methods'] ?? [] as $idx => $pm) {
                         if (!empty($pm['active']) && ($pm['type'] ?? 'both') !== 'deposit') {
-                            $modeBadge = (($pm['mode'] ?? 'manual') === 'auto') ? '⚡' : '✋';
+                            $modeBadge = !empty($pm['auto_verify']) ? '⚡' : '✋';
                             $witMethods[] = [['text' => "{$modeBadge} " . $pm['name'], 'callback_data' => "uwit_pm_{$idx}"]];
                         }
                     }
                     if (!empty($witMethods)) {
                         setState($db, $botId, $tgId, 'await_withdraw_select_pm', ['amt' => $amt]);
-                        sendMsg($token, $chatId, "💸 مبلغ السحب: <b>" . fmtSettingVal($amt) . "</b>\nاختر طريقة / حساب السحب أولاً:", ['inline_keyboard' => $witMethods]);
+                        sendMsg($token, $chatId, "💸 مبلغ السحب: <b>" . fmtSettingVal($amt) . "</b>\nاختر طريقة السحب أولاً:", ['inline_keyboard' => $witMethods]);
                     } else {
                         setState($db, $botId, $tgId, 'await_withdraw_wallet', [
-                            'amt'     => $amt,
-                            'pm_name' => 'سحب عام',
-                            'pm_fee'  => (float)($bot['withdraw_fee_pct'] ?? 0),
-                            'pm_mode' => 'manual',
-                            'pm_prov' => 'shamcash'
+                            'amt'         => $amt,
+                            'pm_name'     => 'سحب عام',
+                            'pm_fee'      => (float)($bot['withdraw_fee_pct'] ?? 0),
+                            'auto_verify' => 0,
+                            'verify_mode' => 'manual'
                         ]);
                         sendMsg($token, $chatId, "💳 أرسل رقم المحفظة / الحساب لاستلام السحب:");
                     }
@@ -1784,8 +1792,8 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             elseif ($state['step'] === 'await_withdraw_wallet') {
                 $amt = (float)$state['temp']['amt'];
                 $pmName = $state['temp']['pm_name'] ?? 'سحب';
-                $pmMode = $state['temp']['pm_mode'] ?? 'manual';
-                $pmProv = $state['temp']['pm_prov'] ?? 'shamcash';
+                $autoVerify = !empty($state['temp']['auto_verify']) ? 1 : 0;
+                $verifyMode = $state['temp']['verify_mode'] ?? 'manual';
                 $feePct = isset($state['temp']['pm_fee']) ? (float)$state['temp']['pm_fee'] : (float)($bot['withdraw_fee_pct'] ?? 0);
                 $net = $amt - ($amt * ($feePct / 100));
                 $txId = $db['next_tx_id']++;
@@ -1794,15 +1802,15 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $user['last_bot_withdraw_ts'] = time();
                 $db['transactions'][] = [
                     'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-                    'type' => 'withdraw', 'method_name' => $pmName, 'provider' => $pmProv, 'mode' => $pmMode,
-                    'amount' => $amt, 'net_amount' => $net, 'wallet' => $text,
+                    'type' => 'withdraw', 'method_name' => $pmName, 'provider' => $verifyMode,
+                    'auto_verify' => $autoVerify, 'amount' => $amt, 'net_amount' => $net, 'wallet' => $text,
                     'idempotency_key' => $idemKey, 'status' => 'pending', 'date' => date('Y-m-d H:i')
                 ];
                 setState($db, $botId, $tgId, '');
                 sendMsg($token, $chatId, "🧾 تم تسجيل طلب السحب <b>#{$txId}</b> عبر <b>" . htmlspecialchars($pmName) . "</b> بمبلغ صافي <b>" . number_format($net) . "</b>.", getUserMainKeyboard($bot));
 
                 $kb = ['inline_keyboard' => [[['text' => '✅ تم التحويل', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض وإرجاع', 'callback_data' => "reject_tx_{$txId}"]]]];
-                sendGroupAlert($db, $bot, 'group_withdraws', "📤 <b>طلب سحب #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b> (" . strtoupper($pmProv) . " / {$pmMode})\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 الصافي: <b>" . number_format($net) . "</b>\n💳 المحفظة: <code>{$text}</code>", $kb);
+                sendGroupAlert($db, $bot, 'group_withdraws', "📤 <b>طلب سحب #{$txId}</b>\n💳 الطريقة: <b>" . htmlspecialchars($pmName) . "</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 الصافي: <b>" . number_format($net) . "</b>\n💳 المحفظة: <code>{$text}</code>", $kb);
             }
             elseif ($state['step'] === 'await_gift_code') {
                 $ok = false;
@@ -1841,7 +1849,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
 }
 $isLogged = isset($_COOKIE['admin_auth']) && hash_equals($expectedToken, $_COOKIE['admin_auth']);
 $flash = '';
-$fetchedAccountsInfo = null;
+$showAccountsQrModal = false;
+$syriaAccountsData = [];
 
 if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['create_bot'])) {
@@ -1910,95 +1919,99 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['maintenance_msg'] = $_POST['maintenance_msg'];
                 saveDB($db); $flash = "✅ تم حفظ الإعدادات والعمولات بنجاح";
             }
-            if (isset($_POST['fetch_syria_accounts'])) {
-                if (!empty($_POST['api_syria_key'])) $b['api_syria_key'] = trim($_POST['api_syria_key']);
-                if (!empty($_POST['api_syria_url'])) $b['api_syria_url'] = trim($_POST['api_syria_url']);
-                $accRes = apiSyriaRequest($b, 'GET', ['resource' => 'accounts', 'action' => 'list']);
-                if (!empty($accRes['ok'])) {
-                    $fetchedAccountsInfo = $accRes['data'];
-                    saveDB($db);
-                    $flash = "✅ تم جلب الحسابات والأرقام وأكواد الكاش من API SYRIA";
-                } else {
-                    $flash = "❌ تعذر جلب الحسابات: " . htmlspecialchars($accRes['error'] ?? '');
+            if (isset($_POST['save_api_key'])) {
+                if (!empty($_POST['api_syria_key'])) {
+                    $b['api_syria_key'] = trim($_POST['api_syria_key']);
                 }
-            }
-            if (isset($_POST['generate_sham_qr'])) {
-                if (!empty($_POST['api_syria_key'])) $b['api_syria_key'] = trim($_POST['api_syria_key']);
-                if (!empty($_POST['api_syria_url'])) $b['api_syria_url'] = trim($_POST['api_syria_url']);
-                $qrRes = apiSyriaRequest($b, 'POST', ['resource' => 'shamcash', 'action' => 'link'], [], true);
-                if (!empty($qrRes['ok']) && !empty($qrRes['data']['qr_png_base64'])) {
-                    $b['shamcash_qr_base64'] = $qrRes['data']['qr_png_base64'];
-                    $b['shamcash_link_id']   = $qrRes['data']['link_id'] ?? '';
-                    saveDB($db);
-                    $flash = "✅ تم إنشاء وعرض QR لربط حساب شام كاش بنجاح";
-                } else {
-                    $flash = "❌ فشل إنشاء QR: " . htmlspecialchars($qrRes['error'] ?? '');
+                if (isset($_POST['api_syria_url'])) {
+                    $b['api_syria_url'] = trim($_POST['api_syria_url']);
                 }
-            }
-            if (isset($_POST['check_sham_qr'])) {
-                $lid = trim((string)($b['shamcash_link_id'] ?? ''));
-                if ($lid !== '') {
-                    $chkRes = apiSyriaRequest($b, 'POST', ['resource' => 'shamcash', 'action' => 'link_check'], ['link_id' => $lid], true);
-                    if (!empty($chkRes['ok']) && !empty($chkRes['data']['linked'])) {
-                        $linkedAddr = trim((string)($chkRes['data']['account']['address'] ?? ''));
-                        if ($linkedAddr !== '') {
-                            $b['payment_methods'][] = [
-                                'name' => 'شام كاش (مربوط بـ QR)',
-                                'address' => $linkedAddr,
-                                'cash_code' => '',
-                                'qr_url' => !empty($b['shamcash_qr_base64']) ? ('data:image/png;base64,' . $b['shamcash_qr_base64']) : '',
-                                'type' => 'both',
-                                'provider' => 'shamcash',
-                                'mode' => 'auto',
-                                'bonus_pct' => null,
-                                'fee_pct' => null,
-                                'active' => 1
-                            ];
-                            $b['shamcash_link_id'] = '';
-                            saveDB($db);
-                            $flash = "✅ تم تأكيد ربط شام كاش وإضافة العنوان <code>" . htmlspecialchars($linkedAddr) . "</code> تلقائياً!";
-                        }
-                    } else {
-                        $flash = "⏳ لم يكتمل مسح QR بعد أو انتهت الجلسة.";
-                    }
+                if (isset($_POST['syriatel_pin'])) {
+                    $b['syriatel_pin'] = trim($_POST['syriatel_pin']);
                 }
-            }
-            if (isset($_POST['save_payments'])) {
-                $b['api_syria_key'] = trim($_POST['api_syria_key'] ?? '');
-                $b['api_syria_url'] = trim($_POST['api_syria_url'] ?? '');
-                $b['syriatel_pin'] = trim($_POST['syriatel_pin'] ?? '');
-                $b['shamcash_confirm_code'] = trim($_POST['shamcash_confirm_code'] ?? '');
+                if (isset($_POST['shamcash_confirm_code'])) {
+                    $b['shamcash_confirm_code'] = trim($_POST['shamcash_confirm_code']);
+                }
                 $b['auto_approve_syria'] = !empty($_POST['auto_approve_syria']) ? 1 : 0;
                 $b['auto_payout_syria']  = !empty($_POST['auto_payout_syria']) ? 1 : 0;
-                if (!empty($_POST['pm_name'])) {
-                    $pmType = $_POST['pm_type'] ?? 'both';
-                    $pmMode = in_array($_POST['pm_mode'] ?? 'manual', ['auto', 'manual'], true) ? $_POST['pm_mode'] : 'manual';
-                    $pmProv = in_array($_POST['pm_provider'] ?? 'shamcash', ['syriatel', 'shamcash', 'usdt'], true) ? $_POST['pm_provider'] : 'shamcash';
-                    $rateVal = isset($_POST['pm_rate']) && $_POST['pm_rate'] !== '' ? (float)$_POST['pm_rate'] : null;
-                    $qrVal = trim($_POST['pm_qr_url'] ?? '');
-                    if ($qrVal === '' && $pmProv === 'shamcash' && !empty($b['shamcash_qr_base64'])) {
-                        $qrVal = 'data:image/png;base64,' . $b['shamcash_qr_base64'];
-                    }
-                    $b['payment_methods'][] = [
-                        'name' => $_POST['pm_name'],
-                        'address' => trim($_POST['pm_address'] ?? ''),
-                        'cash_code' => trim($_POST['pm_cash_code'] ?? ''),
-                        'qr_url' => $qrVal,
-                        'type' => $pmType,
-                        'provider' => $pmProv,
-                        'mode' => $pmMode,
-                        'bonus_pct' => ($pmType === 'deposit' || $pmType === 'both') ? $rateVal : null,
-                        'fee_pct' => ($pmType === 'withdraw' || $pmType === 'both') ? $rateVal : null,
-                        'active' => 1
-                    ];
+                saveDB($db);
+                $flash = "✅ تم حفظ مفتاح API SYRIA والإعدادات بنجاح";
+            }
+            if (isset($_POST['show_accounts_qr'])) {
+                if (!empty($_POST['api_syria_key'])) {
+                    $b['api_syria_key'] = trim($_POST['api_syria_key']);
                 }
-                saveDB($db); $flash = "✅ تم تحديث طرق الدفع وإعدادات API SYRIA";
+                $accRes = apiSyriaRequest($b, 'GET', ['resource' => 'accounts', 'action' => 'list']);
+                if (!empty($accRes['ok'])) {
+                    $syriaAccountsData = $accRes['data'];
+                    $showAccountsQrModal = true;
+                    saveDB($db);
+                } else {
+                    $flash = "❌ تعذر جلب الحسابات و QR: " . htmlspecialchars($accRes['error'] ?? 'تأكد من مفتاح API');
+                }
+            }
+            if (isset($_POST['add_method_card'])) {
+                $name = trim($_POST['pm_name'] ?? '');
+                $addr = trim($_POST['pm_address'] ?? '');
+                $type = in_array($_POST['pm_type'] ?? 'deposit', ['both', 'deposit', 'withdraw'], true) ? $_POST['pm_type'] : 'deposit';
+                $rate = (isset($_POST['pm_rate']) && $_POST['pm_rate'] !== '') ? (float)$_POST['pm_rate'] : null;
+                $minA = (isset($_POST['pm_min_amt']) && $_POST['pm_min_amt'] !== '') ? (float)$_POST['pm_min_amt'] : 0;
+                $autoV = !empty($_POST['pm_auto_verify']) ? 1 : 0;
+                $vMode = in_array($_POST['pm_verify_mode'] ?? 'shamcash', ['manual', 'shamcash', 'syriatel', 'usdt'], true) ? $_POST['pm_verify_mode'] : 'shamcash';
+                $apiW  = trim($_POST['pm_api_wallet'] ?? $addr);
+                $qrImg = trim($_POST['pm_qr_image'] ?? '');
+                if ($qrImg === '' && $addr !== '') {
+                    $qrImg = buildQrImageUrl($addr);
+                }
+                $instr = trim($_POST['pm_instructions'] ?? '');
+
+                if ($name !== '') {
+                    $b['payment_methods'][] = [
+                        'name'         => $name,
+                        'address'      => $addr,
+                        'type'         => $type,
+                        'rate_pct'     => $rate,
+                        'min_amt'      => $minA,
+                        'auto_verify'  => $autoV,
+                        'verify_mode'  => $vMode,
+                        'api_wallet'   => $apiW,
+                        'qr_image'     => $qrImg,
+                        'instructions' => $instr,
+                        'active'       => 1
+                    ];
+                    saveDB($db);
+                    $flash = "✅ تم إضافة طريقة الدفع وحفظ QR الحساب المستلم بنجاح";
+                }
+            }
+            if (isset($_POST['update_method_card']) && isset($_POST['pm_idx'])) {
+                $idx = (int)$_POST['pm_idx'];
+                if (isset($b['payment_methods'][$idx])) {
+                    $curPm = &$b['payment_methods'][$idx];
+                    $curPm['name'] = trim($_POST['pm_name'] ?? $curPm['name']);
+                    $curPm['address'] = trim($_POST['pm_address'] ?? $curPm['address']);
+                    $curPm['type'] = in_array($_POST['pm_type'] ?? 'deposit', ['both', 'deposit', 'withdraw'], true) ? $_POST['pm_type'] : 'deposit';
+                    $curPm['rate_pct'] = (isset($_POST['pm_rate']) && $_POST['pm_rate'] !== '') ? (float)$_POST['pm_rate'] : null;
+                    $curPm['min_amt'] = (isset($_POST['pm_min_amt']) && $_POST['pm_min_amt'] !== '') ? (float)$_POST['pm_min_amt'] : 0;
+                    $curPm['auto_verify'] = !empty($_POST['pm_auto_verify']) ? 1 : 0;
+                    $curPm['verify_mode'] = in_array($_POST['pm_verify_mode'] ?? 'shamcash', ['manual', 'shamcash', 'syriatel', 'usdt'], true) ? $_POST['pm_verify_mode'] : 'shamcash';
+                    $curPm['api_wallet'] = trim($_POST['pm_api_wallet'] ?? $curPm['address']);
+                    $newQr = trim($_POST['pm_qr_image'] ?? '');
+                    if ($newQr !== '') {
+                        $curPm['qr_image'] = $newQr;
+                    } elseif (empty($curPm['qr_image']) && $curPm['address'] !== '') {
+                        $curPm['qr_image'] = buildQrImageUrl($curPm['address']);
+                    }
+                    $curPm['instructions'] = trim($_POST['pm_instructions'] ?? '');
+                    $curPm['active'] = !empty($_POST['pm_active']) ? 1 : 0;
+                    saveDB($db);
+                    $flash = "✅ تم حفظ تعديلات الطريقة <b>" . htmlspecialchars($curPm['name']) . "</b>";
+                }
             }
             if (isset($_POST['delete_pm']) && isset($_POST['pm_idx'])) {
                 $idx = (int)$_POST['pm_idx'];
                 if (isset($b['payment_methods'][$idx])) {
                     array_splice($b['payment_methods'], $idx, 1);
-                    saveDB($db); $flash = "🗑️ تم حذف الحساب";
+                    saveDB($db); $flash = "🗑️ تم حذف الطريقة";
                 }
             }
             if (isset($_POST['clear_user_site']) && !empty($_POST['u_key'])) {
@@ -2095,11 +2108,32 @@ $botTab = $_GET['tab'] ?? 'overview';
         .alert { background:var(--green-bg); border:1px solid var(--green); color:var(--green); padding:12px; border-radius:10px; margin-bottom:14px; font-size:14px; }
         .stat-val { font-size:24px; font-weight:800; color:#fff; margin-top:4px; }
         .hint-box { background:#090d16; border:1px solid #1f2937; border-radius:10px; padding:12px; font-size:12.5px; color:var(--muted); line-height:1.7; margin-bottom:14px; }
-        .pm-row { background:#090d16; border:1px solid #1f2937; border-radius:10px; padding:10px 12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
         .chk-row { display:flex; align-items:center; margin-bottom:10px; font-size:13.5px; color:#e5e7eb; }
-        .qr-box { background:#090d16; border:1px solid #1f2937; border-radius:12px; padding:14px; margin-top:12px; text-align:center; }
-        .qr-box img { max-width:210px; border-radius:10px; background:#fff; padding:6px; }
+        .acc-qr-card { background:#090d16; border:1px solid #1f2937; border-radius:12px; padding:12px; display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+        .acc-qr-card img { width:105px; height:105px; border-radius:8px; background:#fff; padding:4px; flex-shrink:0; }
+        .method-card { background:#0b111d; border:1px solid #1f2937; border-radius:14px; padding:16px; margin-bottom:14px; }
+        .qr-preview-box { display:flex; align-items:center; gap:12px; background:#090d16; border:1px solid #1f2937; border-radius:10px; padding:10px; margin-bottom:12px; }
+        .qr-preview-box img { width:72px; height:72px; border-radius:8px; background:#fff; padding:4px; }
     </style>
+    <script>
+        function copyAddr(val) {
+            if (!val) return;
+            if (navigator.clipboard) {
+                navigator.clipboard.writeText(val);
+            }
+            alert('تم نسخ العنوان / الرقم: ' + val);
+        }
+        function pickQrForFile(inputEl, targetInputId) {
+            const file = inputEl.files && inputEl.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const inp = document.getElementById(targetInputId);
+                if (inp) inp.value = e.target.result;
+            };
+            reader.readAsDataURL(file);
+        }
+    </script>
 </head>
 <body>
 
@@ -2265,102 +2299,178 @@ $botTab = $_GET['tab'] ?? 'overview';
 
             <?php elseif ($botTab === 'payments'): ?>
                 <div class="card">
-                    <h3>💳 حسابات الإيداع والسحب — API SYRIA + QR</h3>
+                    <div class="hint-box">
+                        لكل بوت مفتاح API خاص فيه من <code>apisyria.com</code>. البوت يفحص الحوالة برقم العملية ويأكدها من المصنع (سوري أو دولار) ويزيد الرصيد تلقائياً.
+                    </div>
                     <form method="POST">
                         <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
-                        <div class="grid2">
-                            <div><label>مفتاح API SYRIA</label><input name="api_syria_key" value="<?= htmlspecialchars($b['api_syria_key']) ?>" placeholder="X-Api-Key"></div>
-                            <div><label>رابط الأساس (اختياري)</label><input name="api_syria_url" value="<?= htmlspecialchars($b['api_syria_url'] ?? '') ?>" placeholder="<?= htmlspecialchars(APISYRIA_BASE_URL) ?>"></div>
-                            <div><label>رمز PIN لسيريتيل كاش (للتصريف التلقائي)</label><input name="syriatel_pin" type="text" value="<?= htmlspecialchars($b['syriatel_pin'] ?? '') ?>" placeholder="0000"></div>
-                            <div><label>رمز تأكيد شام كاش (إن وُجد)</label><input name="shamcash_confirm_code" type="text" value="<?= htmlspecialchars($b['shamcash_confirm_code'] ?? '') ?>" placeholder="اختياري"></div>
-                        </div>
-                        <label class="chk-row"><input type="checkbox" name="auto_approve_syria" value="1" <?= !empty($b['auto_approve_syria']) ? 'checked' : '' ?>> تفعيل التحقق والقبول التلقائي للشحن عبر API SYRIA</label>
-                        <label class="chk-row"><input type="checkbox" name="auto_payout_syria" value="1" <?= !empty($b['auto_payout_syria']) ? 'checked' : '' ?>> تفعيل التصريف والتحويل التلقائي للسحب عبر API SYRIA</label>
+                        <label>مفتاح الـ API</label>
+                        <input name="api_syria_key" value="<?= htmlspecialchars($b['api_syria_key']) ?>" placeholder="أدخل مفتاح API SYRIA">
 
-                        <div style="display:flex; gap:8px; flex-wrap:wrap; margin:12px 0;">
-                            <button name="fetch_syria_accounts" class="btn btn-dark">🔄 جلب الأرقام والأكواد والحسابات</button>
-                            <button name="generate_sham_qr" class="btn btn-dark">📷 عرض QR شام كاش</button>
-                            <?php if (!empty($b['shamcash_link_id'])): ?>
-                                <button name="check_sham_qr" class="btn btn-dark">✅ تأكيد ربط QR</button>
-                            <?php endif; ?>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+                            <button name="save_api_key" class="btn">💾 حفظ</button>
+                            <button name="show_accounts_qr" class="btn btn-dark">📷 عرض الحسابات و QR</button>
                         </div>
 
-                        <?php if (!empty($b['shamcash_qr_base64'])): ?>
-                            <div class="qr-box">
-                                <div style="font-size:13px; color:var(--green); margin-bottom:8px;">📷 رمز QR الخاص بشام كاش</div>
-                                <img src="data:image/png;base64,<?= htmlspecialchars($b['shamcash_qr_base64']) ?>" alt="ShamCash QR">
-                                <?php if (!empty($b['shamcash_link_id'])): ?>
-                                    <div style="font-size:12px; color:var(--muted); margin-top:8px;">Link ID: <code><?= htmlspecialchars($b['shamcash_link_id']) ?></code></div>
+                        <label class="chk-row">
+                            <input type="checkbox" name="auto_approve_syria" value="1" <?= !empty($b['auto_approve_syria']) ? 'checked' : '' ?>>
+                            متفعل لهذا البوت • 150 • سعر الدولار 150
+                        </label>
+                    </form>
+
+                    <?php if ($showAccountsQrModal && is_array($syriaAccountsData)): ?>
+                        <hr style="border-color:var(--border); margin:16px 0;">
+                        <h4>📷 الحسابات و QR المرتبطة في API SYRIA</h4>
+                        <?php foreach ($syriaAccountsData['shamcash'] ?? [] as $sc):
+                            $scAddr = trim((string)($sc['account_address'] ?? ''));
+                            $scQr = buildQrImageUrl($scAddr);
+                        ?>
+                            <div class="acc-qr-card">
+                                <div>
+                                    <div style="font-weight:700; color:var(--green);">شام كاش</div>
+                                    <div style="font-size:12.5px; word-break:break-all; margin:6px 0;"><code><?= htmlspecialchars($scAddr) ?></code></div>
+                                    <button type="button" class="btn btn-dark btn-sm" onclick="copyAddr('<?= htmlspecialchars($scAddr, ENT_QUOTES) ?>')">نسخ العنوان</button>
+                                </div>
+                                <?php if ($scQr !== ''): ?>
+                                    <img src="<?= htmlspecialchars($scQr) ?>" alt="ShamCash QR">
                                 <?php endif; ?>
                             </div>
-                        <?php endif; ?>
+                        <?php endforeach; ?>
 
-                        <?php if (is_array($fetchedAccountsInfo)): ?>
-                            <div class="hint-box" style="margin-top:12px;">
-                                <b>الحسابات والأرقام والأكواد المرتبطة في API SYRIA:</b><br>
-                                <?php foreach ($fetchedAccountsInfo['syriatel'] ?? [] as $st): ?>
-                                    • سيريتيل كاش: <code><?= htmlspecialchars($st['gsm'] ?? '') ?></code> | كود الكاش: <code><?= htmlspecialchars($st['cash_code'] ?? '-') ?></code><br>
-                                <?php endforeach; ?>
-                                <?php foreach ($fetchedAccountsInfo['shamcash'] ?? [] as $sc): ?>
-                                    • شام كاش: <code><?= htmlspecialchars($sc['account_address'] ?? '') ?></code><br>
-                                <?php endforeach; ?>
+                        <?php foreach ($syriaAccountsData['syriatel'] ?? [] as $st):
+                            $gsm = trim((string)($st['gsm'] ?? ''));
+                            $cc  = trim((string)($st['cash_code'] ?? ''));
+                            $copyVal = $cc !== '' ? $cc : $gsm;
+                        ?>
+                            <div class="acc-qr-card">
+                                <div>
+                                    <div style="font-weight:700; color:#38bdf8;">سيريتيل كاش — كود <?= htmlspecialchars($cc ?: '-') ?></div>
+                                    <div style="font-size:13px; margin:6px 0;"><code><?= htmlspecialchars($gsm) ?></code></div>
+                                    <button type="button" class="btn btn-dark btn-sm" onclick="copyAddr('<?= htmlspecialchars($copyVal, ENT_QUOTES) ?>')">نسخ العنوان</button>
+                                </div>
                             </div>
-                        <?php endif; ?>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
 
-                        <hr style="border-color:var(--border); margin:15px 0;">
-                        <h4>إضافة حساب إيداع أو سحب جديد (مع الرقم / كود الكاش / صورة QR)</h4>
+                    <hr style="border-color:var(--border); margin:18px 0;">
+                    <h4>➕ إضافة طريقة دفع / حساب جديد</h4>
+                    <form method="POST" class="method-card">
+                        <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                        <label>اسم الطريقة</label>
+                        <input name="pm_name" required placeholder="مثال: شام كاش سوري أو سيريتيل كاش">
+
+                        <label>رقم / عنوان الاستلام</label>
+                        <input name="pm_address" placeholder="عنوان شام كاش أو رقم/كود سيريتيل">
+
+                        <label>النوع</label>
+                        <select name="pm_type">
+                            <option value="both">شحن وسحب</option>
+                            <option value="deposit" selected>شحن فقط</option>
+                            <option value="withdraw">سحب فقط</option>
+                        </select>
+
                         <div class="grid2">
-                            <div><label>اسم الحساب / الطريقة</label><input name="pm_name" placeholder="سيريتيل كاش / شام كاش"></div>
-                            <div><label>رقم المحفظة / العنوان</label><input name="pm_address" placeholder="رقم الموبايل أو عنوان شام كاش"></div>
-                            <div><label>كود الكاش (إن وُجد)</label><input name="pm_cash_code" placeholder="مثال: 123456"></div>
-                            <div><label>رابط أو Base64 صورة QR (تظهر للزبون بالبوت)</label><input name="pm_qr_url" placeholder="https://... أو data:image/png;base64,..."></div>
+                            <div><label>بونص أو عمولة الحساب % (فارغ = الأساسي)</label><input name="pm_rate" type="number" step="0.1" placeholder="% الأساسي"></div>
+                            <div><label>حد أدنى (0 = الافتراضي)</label><input name="pm_min_amt" type="number" step="0.01" value="0"></div>
+                        </div>
+
+                        <label class="chk-row"><input type="checkbox" name="pm_auto_verify" value="1" checked> تحقق تلقائي</label>
+                        <div class="grid2">
                             <div>
-                                <label>المزوّد</label>
-                                <select name="pm_provider">
-                                    <option value="syriatel">سيريتيل كاش</option>
-                                    <option value="shamcash">شام كاش</option>
+                                <label>نوع التحقق التلقائي</label>
+                                <select name="pm_verify_mode">
+                                    <option value="manual">يدوي</option>
+                                    <option value="shamcash" selected>شام كاش</option>
+                                    <option value="syriatel">سيريتيل</option>
                                     <option value="usdt">USDT</option>
                                 </select>
                             </div>
                             <div>
-                                <label>طريقة التنفيذ</label>
-                                <select name="pm_mode">
-                                    <option value="auto">تلقائي (API SYRIA)</option>
-                                    <option value="manual">يدوي</option>
-                                </select>
+                                <label>عنوان المحفظة بـ API</label>
+                                <input name="pm_api_wallet" placeholder="عنوان شام كاش (32 حرف) أو رقم/كود الحساب">
                             </div>
-                            <div>
-                                <label>النوع</label>
-                                <select name="pm_type">
-                                    <option value="both">شحن وسحب</option>
-                                    <option value="deposit">شحن فقط</option>
-                                    <option value="withdraw">سحب فقط</option>
-                                </select>
-                            </div>
-                            <div><label>بونص أو عمولة الحساب % (اختياري)</label><input name="pm_rate" type="number" step="0.1" placeholder="اتركه فارغاً لاستخدام العام"></div>
                         </div>
-                        <button name="save_payments" class="btn">💾 حفظ وإضافة الحساب</button>
+
+                        <label>صورة الحساب (لتظهر للزبون) — رابط أو Base64</label>
+                        <input type="file" accept="image/*" onchange="pickQrForFile(this, 'new_pm_qr_input')" style="padding:6px;">
+                        <input id="new_pm_qr_input" name="pm_qr_image" placeholder="رابط صورة أو Base64 (يُتولد QR تلقائياً من العنوان إن تُرك فارغاً)">
+
+                        <label>تعليمات إضافية (اختياري)</label>
+                        <input name="pm_instructions" value="ادخل رقم العملية فقط." placeholder="ادخل رقم العملية فقط.">
+
+                        <button name="add_method_card" class="btn">💾 حفظ وإضافة الطريقة</button>
                     </form>
 
                     <hr style="border-color:var(--border); margin:18px 0;">
-                    <h4>الحسابات الحالية (<?= count($b['payment_methods']) ?>)</h4>
+                    <h4>الطرق المضافة (<?= count($b['payment_methods']) ?>)</h4>
+
                     <?php foreach ($b['payment_methods'] as $idx => $pm):
-                        $mLbl = (($pm['mode'] ?? 'manual') === 'auto') ? 'تلقائي' : 'يدوي';
-                        $pLbl = strtoupper($pm['provider'] ?? 'shamcash');
+                        $qrSrc = trim((string)($pm['qr_image'] ?? ''));
+                        if ($qrSrc === '' && !empty($pm['address'])) {
+                            $qrSrc = buildQrImageUrl($pm['address']);
+                        }
+                        $inputQrId = "edit_pm_qr_{$idx}";
                     ?>
-                        <div class="pm-row">
-                            <div>
-                                <b><?= htmlspecialchars($pm['name']) ?></b> • <span class="badge badge-on"><?= "{$pLbl} • {$mLbl}" ?></span><br>
-                                <small style="color:var(--muted);">
-                                    النوع: <?= htmlspecialchars($pm['type']) ?> • <code><?= htmlspecialchars($pm['address'] ?: 'بدون رقم') ?></code>
-                                    <?php if (!empty($pm['cash_code'])): ?> • كود: <code><?= htmlspecialchars($pm['cash_code']) ?></code><?php endif; ?>
-                                    <?php if (!empty($pm['qr_url'])): ?> • QR ✅<?php endif; ?>
-                                </small>
-                            </div>
-                            <form method="POST" style="margin:0;">
+                        <div class="method-card">
+                            <form method="POST">
                                 <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
                                 <input type="hidden" name="pm_idx" value="<?= $idx ?>">
-                                <button name="delete_pm" class="btn btn-red btn-sm">حذف</button>
+
+                                <label>اسم الطريقة</label>
+                                <input name="pm_name" value="<?= htmlspecialchars($pm['name']) ?>">
+
+                                <label>رقم / عنوان الاستلام</label>
+                                <input name="pm_address" value="<?= htmlspecialchars($pm['address'] ?? '') ?>">
+
+                                <label>النوع</label>
+                                <select name="pm_type">
+                                    <option value="both" <?= ($pm['type'] ?? '')==='both'?'selected':'' ?>>شحن وسحب</option>
+                                    <option value="deposit" <?= ($pm['type'] ?? '')==='deposit'?'selected':'' ?>>شحن فقط</option>
+                                    <option value="withdraw" <?= ($pm['type'] ?? '')==='withdraw'?'selected':'' ?>>سحب فقط</option>
+                                </select>
+
+                                <div class="grid2">
+                                    <div><label>بونص أو عمولة الحساب % (فارغ = الأساسي)</label><input name="pm_rate" type="number" step="0.1" value="<?= htmlspecialchars($pm['rate_pct'] !== null ? (string)$pm['rate_pct'] : '') ?>" placeholder="% الأساسي"></div>
+                                    <div><label>حد أدنى (0 = الافتراضي)</label><input name="pm_min_amt" type="number" step="0.01" value="<?= htmlspecialchars((string)($pm['min_amt'] ?? 0)) ?>"></div>
+                                </div>
+
+                                <label class="chk-row"><input type="checkbox" name="pm_auto_verify" value="1" <?= !empty($pm['auto_verify']) ? 'checked' : '' ?>> تحقق تلقائي</label>
+                                <div class="grid2">
+                                    <div>
+                                        <label>نوع التحقق التلقائي</label>
+                                        <select name="pm_verify_mode">
+                                            <option value="manual" <?= ($pm['verify_mode'] ?? '')==='manual'?'selected':'' ?>>يدوي</option>
+                                            <option value="shamcash" <?= ($pm['verify_mode'] ?? '')==='shamcash'?'selected':'' ?>>شام كاش</option>
+                                            <option value="syriatel" <?= ($pm['verify_mode'] ?? '')==='syriatel'?'selected':'' ?>>سيريتيل</option>
+                                            <option value="usdt" <?= ($pm['verify_mode'] ?? '')==='usdt'?'selected':'' ?>>USDT</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label>عنوان المحفظة بـ API</label>
+                                        <input name="pm_api_wallet" value="<?= htmlspecialchars($pm['api_wallet'] ?? ($pm['address'] ?? '')) ?>" placeholder="عنوان شام كاش أو رقم الحساب">
+                                    </div>
+                                </div>
+
+                                <label>صورة الحساب (لتظهر للزبون)</label>
+                                <?php if ($qrSrc !== ''): ?>
+                                    <div class="qr-preview-box">
+                                        <img src="<?= htmlspecialchars($qrSrc) ?>" alt="QR">
+                                        <div style="font-size:12px; color:var(--muted);">QR الحساب المستلم جاهز للعرض للزبون</div>
+                                    </div>
+                                <?php endif; ?>
+                                <input type="file" accept="image/*" onchange="pickQrForFile(this, '<?= $inputQrId ?>')" style="padding:6px;">
+                                <input id="<?= $inputQrId ?>" name="pm_qr_image" value="<?= htmlspecialchars($pm['qr_image'] ?? '') ?>" placeholder="رابط صورة أو Base64">
+
+                                <label>تعليمات إضافية (اختياري)</label>
+                                <input name="pm_instructions" value="<?= htmlspecialchars($pm['instructions'] ?? '') ?>" placeholder="ادخل رقم العملية فقط.">
+
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                                    <label class="chk-row" style="margin:0;"><input type="checkbox" name="pm_active" value="1" <?= !empty($pm['active']) ? 'checked' : '' ?>> مفعّلة</label>
+                                    <div style="display:flex; gap:8px;">
+                                        <button name="update_method_card" class="btn btn-sm">💾 حفظ</button>
+                                        <button name="delete_pm" class="btn btn-red btn-sm">🗑️ حذف</button>
+                                    </div>
+                                </div>
                             </form>
                         </div>
                     <?php endforeach; ?>
