@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة السريعة: استجابة فورية لنقرات الأزرار + TiDB Cloud + جسر Python (curl_cffi + move_verified)
+ * النسخة الكاملة الموحّدة: TiDB Cloud + جسر Python (curl_cffi + move_verified) + شحن/سحب/إنشاء حساب + إدارة الأزرار + الإحصائيات + مصحح الأخطاء
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -836,20 +836,29 @@ function recordErrorLog(&$db, $botId, $endpoint, $playerId, $errMsg) {
     }
 }
 
+function resolveAlertTargetChat($bot) {
+    $t = trim((string)($bot['group_alerts'] ?? ''));
+    if ($t !== '') return $t;
+    $admins = $bot['admins'] ?? [];
+    return !empty($admins) ? (string)$admins[0] : '';
+}
+
 function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabel = '') {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'error_type' => 'error', 'error' => 'بيانات الكاشيرة غير مكتملة'];
     }
     $bridgeUrl = rtrim(BASE_URL, '/') . '/api/cashier';
     $reqBody = [
-        'cashier_url'  => $bot['cashier_url'] ?: 'https://agents.ichancy.com',
-        'cashier_user' => $bot['cashier_user'],
-        'cashier_pass' => $bot['cashier_pass'],
-        'parent_id'    => $bot['parent_id'] ?? '',
-        'currency'     => $bot['currency'] ?: 'NPS',
-        'proxy_url'    => $bot['proxy_url'] ?? '',
-        'action'       => $action,
-        'payload'      => $payload
+        'cashier_url'   => $bot['cashier_url'] ?: 'https://agents.ichancy.com',
+        'cashier_user'  => $bot['cashier_user'],
+        'cashier_pass'  => $bot['cashier_pass'],
+        'parent_id'     => $bot['parent_id'] ?? '',
+        'currency'      => $bot['currency'] ?: 'NPS',
+        'proxy_url'     => $bot['proxy_url'] ?? '',
+        'bot_token'     => $bot['token'] ?? '',
+        'alert_chat_id' => resolveAlertTargetChat($bot),
+        'action'        => $action,
+        'payload'       => $payload
     ];
 
     $t0 = microtime(true);
@@ -951,17 +960,21 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         return;
     }
 
+    // 1) خصم من رصيد البوت أول شي بخطوة وحدة
     $user['balance'] = round($curBal - $botAmt, 2);
     saveDB($db);
 
+    // 2) رسالة جاري + قراءة رصيد الكاشيرة قبل العملية
     sendMsg($token, $chatId, "⏳ جاري شحن حسابك...");
     $beforeCashier = siteReadAgentWallet($bot, $db);
 
+    // 3) حساب المبلغ على الموقع
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($rate <= 0) $rate = 1;
     $siteAmt = round($botAmt * $rate, 2);
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
 
+    // 4) الشحن مع التحقق
     $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع');
     if (!empty($moveRes['ok'])) {
         $db['transactions'][] = [
@@ -1205,6 +1218,7 @@ function buildMoneyReportText(&$db, $bot, $periodKey = 'today', $customDays = 0)
         . "⬇️ سحب من الموقع: <b>" . number_format($siteOutAmt) . "</b> — {$siteOutCnt}\n"
         . "⚖️ صافي الموقع (تعبئة - سحب): <b>" . number_format($siteInAmt - $siteOutAmt) . "</b>\n"
         . "💸 عمولات سحب الموقع: <b>" . number_format($siteOutFeesAmt) . "</b>\n\n"
+        . "🎁 بونصات: <b>" . number_format($bonusesAmt) . "</b> — {$bonusesCnt}\n"
         . "👤 مستخدمين جدد: <b>{$newUsers}</b> (الكل: <b>{$totalUsers}</b>)\n"
         . "⏳ طلبات معلقة بالفترة: <b>{$pendingCnt}</b>\n"
         . "💰 مجموع أرصدة البوت الآن: <b>" . number_format($totalBalances) . "</b>";
@@ -1461,7 +1475,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
         $cbId = $cb['id'] ?? '';
-        // رد فوري لتلغرام لإزالة مؤشر الانتظار على الزر بلحظة
         ackCb($token, $cbId);
 
         $data = $cb['data'] ?? '';
