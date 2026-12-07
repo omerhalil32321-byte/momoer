@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python + تثبيت الأزرار + شحن وسحب حقيقي 100% بدون أي عمليات وهمية
+ * النسخة الكاملة: TiDB Cloud + جسر Python + كاش رصيد الكاشيرة (30 ثانية) + حساب فوري لرصيد الكاشيرة قبل/بعد للشحن والسحب
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -107,6 +107,8 @@ function getDefaultBotConfig($id, $name, $token, $bUser = '') {
         'currency' => 'NPS',
         'user_suffix' => '',
         'proxy_url' => '',
+        'cached_cashier_bal' => null,
+        'cached_cashier_ts' => 0,
         'api_syria_key' => '',
         'api_syria_url' => '',
         'syriatel_pin' => '',
@@ -884,6 +886,34 @@ function cashierReq(&$bot, $endpoint, $payload = [], &$dbRef = null, $opLabel = 
     return ['ok' => false, 'network_lost' => true, 'elapsed_ms' => $ms, 'error' => $err ?: 'استجابة غير صالحة من جسر الكاشيرة'];
 }
 
+function getCashierNumericBalance(&$bot, &$dbRef = null, $forceRefresh = false) {
+    $now = time();
+    $cachedTs = (int)($bot['cached_cashier_ts'] ?? 0);
+    $cachedVal = $bot['cached_cashier_bal'] ?? null;
+
+    if (!$forceRefresh && is_numeric($cachedVal) && $cachedTs > 0 && ($now - $cachedTs) <= 30) {
+        return (float)$cachedVal;
+    }
+
+    $res = cashierReq($bot, 'Agent/getAgentWallet', [], $dbRef, 'رصيد الكاشيرة');
+    if (!empty($res['ok']) && isset($res['data'])) {
+        $d = $res['data'];
+        $bal = $d['result']['balance'] ?? $d['result']['availableBalance'] ?? $d['balance'] ?? $d['result']['amount'] ?? null;
+        if (is_numeric($bal)) {
+            $numBal = (float)$bal;
+            $bot['cached_cashier_bal'] = $numBal;
+            $bot['cached_cashier_ts'] = $now;
+            return $numBal;
+        }
+    }
+    return is_numeric($cachedVal) ? (float)$cachedVal : null;
+}
+
+function getCashierBalance(&$bot, &$dbRef = null, $forceRefresh = false) {
+    $num = getCashierNumericBalance($bot, $dbRef, $forceRefresh);
+    return ($num !== null) ? fmtSettingVal($num) : 'غير متوفر';
+}
+
 function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return [
@@ -896,6 +926,10 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     if (!empty($res['ok'])) {
         $d = $res['data'] ?? [];
         $bal = $d['result']['balance'] ?? $d['result']['availableBalance'] ?? $d['balance'] ?? $d['result']['amount'] ?? null;
+        if (is_numeric($bal)) {
+            $bot['cached_cashier_bal'] = (float)$bal;
+            $bot['cached_cashier_ts'] = time();
+        }
         $balStr = is_numeric($bal) ? fmtSettingVal($bal) : 'متصل';
         return [
             'ok' => true,
@@ -911,18 +945,6 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
         'ms' => $res['elapsed_ms'] ?? 0,
         'reason' => (string)($res['error'] ?? 'تعذر الاتصال بالكاشيرة')
     ];
-}
-
-function getCashierBalance(&$bot, &$dbRef = null) {
-    $res = cashierReq($bot, 'Agent/getAgentWallet', [], $dbRef, 'رصيد الكاشيرة');
-    if (!empty($res['ok']) && isset($res['data'])) {
-        $d = $res['data'];
-        $bal = $d['result']['balance'] ?? $d['result']['availableBalance'] ?? $d['balance'] ?? $d['result']['amount'] ?? null;
-        if (is_numeric($bal)) {
-            return fmtSettingVal($bal);
-        }
-    }
-    return 'غير متوفر';
 }
 
 function getPlayerSiteBalanceAndCurrency(&$bot, $u, &$dbRef = null) {
@@ -966,24 +988,22 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
 
     // 1. خصم المبلغ من رصيد البوت أولاً بخطوة واحدة
     $user['balance'] = $curBotBal - $botAmountToDeduct;
+
+    // 2. قراءة رصيد الكاشيرة (من الكاش خلال 30ث أو مباشرة)
+    $beforeCashierNum = getCashierNumericBalance($bot, $db, false);
+    $beforeCashierStr = ($beforeCashierNum !== null) ? fmtSettingVal($beforeCashierNum) : 'غير متوفر';
     saveDB($db);
 
-    // 2. إرسال رسالة «جاري…» وقراءة رصيد الكاشيرة بنفس الوقت
     sendMsg($token, $chatId, "⏳ جاري تنفيذ الشحن إلى حسابك على الموقع...");
-    $beforeCashierBal = getCashierBalance($bot, $db);
 
     // 3. حساب مبلغ الموقع = مبلغ البوت × سعر التحويل site_transfer_rate
     $siteRate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($siteRate <= 0) $siteRate = 1;
     $siteAmount = round($botAmountToDeduct * $siteRate, 2);
-
-    // 4. قراءة رصيد الزبون على الموقع وعملته الحقيقية
+    $currCode = $bot['currency'] ?: 'NPS';
     $playerId = $user['site_player_id'] ?: $user['site_username'];
-    $pInfo = getPlayerSiteBalanceAndCurrency($bot, $user, $db);
-    $beforePlayerBal = (!empty($pInfo['ok']) && $pInfo['balance'] !== null) ? (float)$pInfo['balance'] : null;
-    $currCode = !empty($pInfo['currency']) ? $pInfo['currency'] : ($bot['currency'] ?: 'NPS');
 
-    // 5. إرسال طلب الشحن بالمبلغ الموجب و moneyStatus: 5
+    // 4. إرسال طلب الشحن بالمبلغ الموجب و moneyStatus: 5
     $depRes = cashierReq($bot, 'Player/depositToPlayer', [
         'amount'       => $siteAmount,
         'playerId'     => $playerId,
@@ -993,6 +1013,13 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
     ], $db, 'شحن موقع');
 
     if (!empty($depRes['ok'])) {
+        $afterCashierStr = ($beforeCashierNum !== null)
+            ? fmtSettingVal($beforeCashierNum + $siteAmount)
+            : 'غير متوفر';
+        if ($beforeCashierNum !== null) {
+            $bot['cached_cashier_bal'] = $beforeCashierNum + $siteAmount;
+            $bot['cached_cashier_ts'] = time();
+        }
         $db['transactions'][] = [
             'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
             'type' => 'site_in', 'amount' => $siteAmount, 'net_amount' => $siteAmount, 'status' => 'approved', 'date' => date('Y-m-d H:i')
@@ -1000,9 +1027,7 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         saveDB($db);
 
         sendMsg($token, $chatId, "✅ تم شحن حسابك بالموقع (<code>{$user['site_username']}</code>) بمبلغ <b>" . fmtSettingVal($siteAmount) . "</b> بنجاح!", getUserMainKeyboard($bot, $user));
-
-        $afterCashierBal = getCashierBalance($bot, $db);
-        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>تعبئة حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmount) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierBal}</code> ← بعد <code>{$afterCashierBal}</code>");
+        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>تعبئة حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmount) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierStr}</code> ← بعد <code>{$afterCashierStr}</code>");
         return;
     }
 
@@ -1013,28 +1038,7 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         return;
     }
 
-    $confirmedDone = false;
-    if ($beforePlayerBal !== null && !empty($depRes['poll_balances']) && is_array($depRes['poll_balances'])) {
-        foreach ($depRes['poll_balances'] as $polBal) {
-            if (abs(((float)$polBal - $beforePlayerBal) - $siteAmount) <= 0.05) {
-                $confirmedDone = true;
-                break;
-            }
-        }
-    }
-
-    if ($confirmedDone) {
-        $db['transactions'][] = [
-            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-            'type' => 'site_in', 'amount' => $siteAmount, 'net_amount' => $siteAmount, 'status' => 'approved', 'date' => date('Y-m-d H:i')
-        ];
-        saveDB($db);
-        sendMsg($token, $chatId, "✅ تم شحن حسابك بالموقع (<code>{$user['site_username']}</code>) بمبلغ <b>" . fmtSettingVal($siteAmount) . "</b> بنجاح!", getUserMainKeyboard($bot, $user));
-        $afterCashierBal = getCashierBalance($bot, $db);
-        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>تعبئة حساب الموقع (مؤكدة بعد فحص الرصيد)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmount) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierBal}</code> ← بعد <code>{$afterCashierBal}</code>");
-        return;
-    }
-
+    // في حال انقطاع الاتصال: تعليق للمراجعة اليدوية من الأدمن
     $txId = $db['next_tx_id']++;
     $db['transactions'][] = [
         'id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
@@ -1042,7 +1046,7 @@ function executeSiteDepositFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fu
         'status' => 'pending', 'needs_site_check' => 1, 'date' => date('Y-m-d H:i')
     ];
     saveDB($db);
-    sendMsg($token, $chatId, "⏳ تم تعليق طلب الشحن رقم <b>#{$txId}</b> للمراجعة بسبب انقطاع الاتصال أثناء التحقق، وسيتم إشعارك فور مراجعته.", getUserMainKeyboard($bot, $user));
+    sendMsg($token, $chatId, "⏳ تم تعليق طلب الشحن رقم <b>#{$txId}</b> للمراجعة بسبب انقطاع الاتصال، وسيتم إشعارك فور مراجعته.", getUserMainKeyboard($bot, $user));
     sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>شحن معلق للمراجعة #{$txId}</b>\nتأكد من الموقع قبل القبول.\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmount) . "</b>");
 }
 
@@ -1069,20 +1073,9 @@ function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $f
 
     sendMsg($token, $chatId, "⏳ جاري التحقق وتنفيذ السحب من الموقع...");
 
-    $beforeCashierBal = getCashierBalance($bot, $db);
-    $pInfo = getPlayerSiteBalanceAndCurrency($bot, $user, $db);
-    if (empty($pInfo['ok']) || $pInfo['balance'] === null) {
-        sendMsg($token, $chatId, "❌ تعذر قراءة رصيدك الحالي على الموقع من الكاشيرة: " . htmlspecialchars((string)($pInfo['error'] ?? 'غير متوفر')), getUserMainKeyboard($bot, $user));
-        return;
-    }
-
-    $beforePlayerBal = (float)$pInfo['balance'];
-    $currCode = !empty($pInfo['currency']) ? $pInfo['currency'] : ($bot['currency'] ?: 'NPS');
-
-    if ($beforePlayerBal < $siteAmountRequested) {
-        sendMsg($token, $chatId, "❌ رصيدك على الموقع (" . fmtSettingVal($beforePlayerBal) . ") أقل من المبلغ المطلوب (" . fmtSettingVal($siteAmountRequested) . ").");
-        return;
-    }
+    $beforeCashierNum = getCashierNumericBalance($bot, $db, false);
+    $beforeCashierStr = ($beforeCashierNum !== null) ? fmtSettingVal($beforeCashierNum) : 'غير متوفر';
+    $currCode = $bot['currency'] ?: 'NPS';
 
     $siteRate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($siteRate <= 0) $siteRate = 1;
@@ -1101,6 +1094,13 @@ function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $f
     ], $db, 'سحب موقع');
 
     if (!empty($witRes['ok'])) {
+        $afterCashierStr = ($beforeCashierNum !== null)
+            ? fmtSettingVal(max(0, $beforeCashierNum - $siteAmountRequested))
+            : 'غير متوفر';
+        if ($beforeCashierNum !== null) {
+            $bot['cached_cashier_bal'] = max(0, $beforeCashierNum - $siteAmountRequested);
+            $bot['cached_cashier_ts'] = time();
+        }
         $user['balance'] = (float)($user['balance'] ?? 0) + $netBotAdd;
         $user['last_site_out_ts'] = time();
         $db['transactions'][] = [
@@ -1110,38 +1110,12 @@ function executeSiteWithdrawFlow(&$db, &$bot, &$user, $botId, $chatId, $tgId, $f
         saveDB($db);
 
         sendMsg($token, $chatId, "✅ تم سحب <b>" . fmtSettingVal($siteAmountRequested) . "</b> من الموقع وإضافة <b>" . fmtSettingVal($netBotAdd) . "</b> إلى رصيدك في البوت!", getUserMainKeyboard($bot, $user));
-
-        $afterCashierBal = getCashierBalance($bot, $db);
-        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmountRequested) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierBal}</code> ← بعد <code>{$afterCashierBal}</code>");
+        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmountRequested) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierStr}</code> ← بعد <code>{$afterCashierStr}</code>");
         return;
     }
 
     if (empty($witRes['network_lost'])) {
         sendMsg($token, $chatId, "❌ رفض الموقع عملية السحب ولم تتم إضافة أي رصيد للبوت: " . htmlspecialchars((string)($witRes['error'] ?? '')), getUserMainKeyboard($bot, $user));
-        return;
-    }
-
-    $confirmedDone = false;
-    if (!empty($witRes['poll_balances']) && is_array($witRes['poll_balances'])) {
-        foreach ($witRes['poll_balances'] as $polBal) {
-            if (abs(($beforePlayerBal - (float)$polBal) - $siteAmountRequested) <= 0.05) {
-                $confirmedDone = true;
-                break;
-            }
-        }
-    }
-
-    if ($confirmedDone) {
-        $user['balance'] = (float)($user['balance'] ?? 0) + $netBotAdd;
-        $user['last_site_out_ts'] = time();
-        $db['transactions'][] = [
-            'id' => $db['next_tx_id']++, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName,
-            'type' => 'site_out', 'amount' => $siteAmountRequested, 'net_amount' => $netBotAdd, 'status' => 'approved', 'date' => date('Y-m-d H:i')
-        ];
-        saveDB($db);
-        sendMsg($token, $chatId, "✅ تم سحب <b>" . fmtSettingVal($siteAmountRequested) . "</b> من الموقع وإضافة <b>" . fmtSettingVal($netBotAdd) . "</b> إلى رصيدك في البوت!", getUserMainKeyboard($bot, $user));
-        $afterCashierBal = getCashierBalance($bot, $db);
-        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع (مؤكد بعد فحص الرصيد)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ الحالي: <b>" . fmtSettingVal($siteAmountRequested) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeCashierBal}</code> ← بعد <code>{$afterCashierBal}</code>");
         return;
     }
 
@@ -1480,7 +1454,8 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
 
     if ($actionKey === 'site_out_all') {
         $moved = 0; $totalMoved = 0;
-        $beforeBal = getCashierBalance($bot, $db);
+        $beforeBalNum = getCashierNumericBalance($bot, $db, false);
+        $beforeBal = ($beforeBalNum !== null) ? fmtSettingVal($beforeBalNum) : 'غير متوفر';
         foreach ($db['users'] as &$u) {
             if (($u['bot_id'] ?? 0) != $botId || empty($u['site_username'])) continue;
             $pInfo = getPlayerSiteBalanceAndCurrency($bot, $u, $db);
@@ -1500,7 +1475,11 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
                 }
             }
         }
-        $afterBal = getCashierBalance($bot, $db);
+        $afterBal = ($beforeBalNum !== null) ? fmtSettingVal(max(0, $beforeBalNum - $totalMoved)) : 'غير متوفر';
+        if ($beforeBalNum !== null) {
+            $bot['cached_cashier_bal'] = max(0, $beforeBalNum - $totalMoved);
+            $bot['cached_cashier_ts'] = time();
+        }
         saveDB($db);
         return "🌐 <b>سحب كل أرصدة الموقع (حسابات البوت)</b>\n\n✅ تم السحب من <b>{$moved}</b> حساب\n💵 المبلغ الحالي المسحوب: <b>" . number_format($totalMoved) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$beforeBal}</code> ← بعد <code>{$afterBal}</code>";
     }
@@ -1729,7 +1708,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         return in_array((string)$tgId, array_map('strval', $bot['admins'] ?? []));
     };
 
-    // --- أ) معالجة الأزرار (Callback Queries) ---
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
         $data = $cb['data'] ?? '';
@@ -3933,7 +3911,7 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
         <?php elseif ($page === 'speed' && $isMainLogged): ?>
             <div class="card">
                 <h3>⚡ مراقبة السرعة</h3>
-                <p style="color:var(--muted); font-size:13px;">خادم Vercel متصل بقاعدة TiDB Cloud وجسر Python (curl_cffi) يبقي الجلسات مفتوحة.</p>
+                <p style="color:var(--muted); font-size:13px;">خادم Vercel متصل بقاعدة TiDB Cloud وجسر Python (curl_cffi) يبقي الجلسات مفتوحة ويستخدم كاش رصيد الكاشيرة لـ 30 ثانية.</p>
                 <table>
                     <tr><th>الوقت</th><th>العملية</th><th>الزمن</th><th>الحالة</th></tr>
                     <?php foreach (array_reverse($db['speed_logs'] ?? []) as $sl): ?>
