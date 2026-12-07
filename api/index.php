@@ -1,12 +1,15 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: سرعة استجابة فورية لأزرار الزبائن + عرض القائمة الرئيسية ورسالة الأمر + تنظيم حسابات الإيداع التلقائي باللوحة الخارجية + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة بدون أي تبسيط: TiDB Cloud + جسر Python (curl_cffi + move_verified) + جميع المسارات والميزات
  */
 
 date_default_timezone_set('Asia/Damascus');
 header('Content-Type: text/html; charset=utf-8');
 
+// =========================================================================
+// 1. الإعدادات الأساسية وبيانات قاعدة البيانات (TiDB Cloud)
+// =========================================================================
 define('ADMIN_EMAIL', getenv('ADMIN_EMAIL') ?: 'admin@example.com');
 define('ADMIN_PASS',  getenv('ADMIN_PASS')  ?: '123456');
 define('AUTH_SECRET', getenv('AUTH_SECRET') ?: 'center_secret_2026_key');
@@ -23,6 +26,9 @@ $proto = (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) ? $_SERVER['HTTP_X_FORWARD
 $host  = $_SERVER['HTTP_HOST'] ?? 'localhost';
 define('BASE_URL', $proto . "://" . $host . "/");
 
+// =========================================================================
+// 2. نظام التخزين الدائم (TiDB Cloud عبر PDO + SSL)
+// =========================================================================
 function getPDO() {
     static $pdo = null;
     if ($pdo === null) {
@@ -48,6 +54,18 @@ function getPDO() {
         }
     }
     return $pdo;
+}
+
+function parseUserAmount($raw) {
+    $map = [
+        '٠'=>'0','١'=>'1','٢'=>'2','٣'=>'3','٤'=>'4','٥'=>'5','٦'=>'6','٧'=>'7','٨'=>'8','٩'=>'9',
+        '۰'=>'0','۱'=>'1','۲'=>'2','۳'=>'3','۴'=>'4','۵'=>'5','۶'=>'6','۷'=>'7','۸'=>'8','۹'=>'9',
+        '٬'=>'','،'=>'',','=>'',' '=>''
+    ];
+    $clean = strtr(trim((string)$raw), $map);
+    if ($clean === '' || !is_numeric($clean)) return null;
+    $val = (float)$clean;
+    return ($val > 0) ? $val : null;
 }
 
 function getDefaultUserButtonsConfig() {
@@ -352,6 +370,9 @@ function &getBotById(&$db, $id) {
     return $null;
 }
 
+// =========================================================================
+// 3. دوال تلغرام + الكروبات + الإحصائيات + فحص اللاعبين + الكاشيرة
+// =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
     curl_setopt_array($ch, [
@@ -360,7 +381,7 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
         CURLOPT_CONNECTTIMEOUT => 1.5,
-        CURLOPT_TIMEOUT => 2.5
+        CURLOPT_TIMEOUT => 3
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -408,7 +429,7 @@ function sendMethodCardToUser($token, $chatId, $pm, $caption) {
                     'parse_mode' => 'HTML'
                 ],
                 CURLOPT_CONNECTTIMEOUT => 1.5,
-                CURLOPT_TIMEOUT => 5
+                CURLOPT_TIMEOUT => 7
             ]);
             curl_exec($chP);
             curl_close($chP);
@@ -1524,6 +1545,9 @@ function getAdminMainKeyboard($bot) {
     ]];
 }
 
+// =========================================================================
+// 4. مستقبل Webhook تلغرام
+// =========================================================================
 if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     $botId = (int)$_GET['bot_id'];
     $bot = &getBotById($db, $botId);
@@ -1539,10 +1563,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
-        $cbId = $cb['id'] ?? '';
-        // رد فوري لتلغرام قبل أي شيء لتكون سرعة الضغط أقل من 0.1 ثانية
-        ackCb($token, $cbId);
-
+        ackCb($token, $cb['id'] ?? '');
         $data = $cb['data'] ?? '';
         $chatId = $cb['message']['chat']['id'];
         $msgId = $cb['message']['message_id'];
@@ -1685,7 +1706,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     'verify_mode' => $pm['verify_mode'] ?? 'manual',
                     'api_wallet' => trim((string)($pm['api_wallet'] ?? $addr)),
                     'pm_addr' => $addr, 'pm_min_amt' => (float)($pm['min_amt'] ?? ($bot['min_deposit'] ?? 0))
-                ], false);
+                ], true);
                 $cap = "💳 <b>{$pm['name']}</b>";
                 if ($addr !== '') $cap .= "\n📥 رقم / عنوان الاستلام:\n<code>" . htmlspecialchars($addr) . "</code>";
                 $cap .= "\n🎁 البونص: <b>{$pmRate}%</b> • 💵 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>";
@@ -1702,7 +1723,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 setState($db, $botId, $tgId, 'await_withdraw_wallet', [
                     'amt' => $amt, 'pm_name' => $pm['name'], 'pm_fee' => $pmFee,
                     'auto_verify' => !empty($pm['auto_verify']) ? 1 : 0, 'verify_mode' => $pm['verify_mode'] ?? 'manual'
-                ], false);
+                ], true);
                 sendMsg($token, $chatId, "📤 <b>سحب عبر {$pm['name']}</b>\n💸 العمولة: <b>{$pmFee}%</b>\n\nأرسل الآن رقم المحفظة / الحساب لاستلام السحب:");
             }
             exit('OK');
@@ -1730,20 +1751,20 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         }
 
         if ($data === 'u_home') {
-            setState($db, $botId, $tgId, '', [], $dbDirty);
-            $bal = number_format($user['balance'] ?? 0);
+            setState($db, $botId, $tgId, '', [], true);
+            $bal = number_format((float)($user['balance'] ?? 0));
             $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك"));
             editMsg($token, $chatId, $msgId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>\n🆔 ID: <code>{$tgId}</code>", getUserMainKeyboard($bot, $user));
         } elseif ($data === 'u_site_menu') {
             $mPayload = buildSiteMenuPayload($bot, $user, $db);
-            if ($dbDirty) saveDB($db);
+            saveDB($db);
             editMsg($token, $chatId, $msgId, $mPayload['text'], $mPayload['kb']);
         } elseif ($data === 'u_reg_site') {
             if (!empty($user['site_username'])) {
                 if ($dbDirty) saveDB($db);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "❌ لديك حساب إيشانسي مسجل مسبقاً (<code>{$user['site_username']}</code>).");
             } else {
-                setState($db, $botId, $tgId, 'await_reg_user', [], $dbDirty);
+                setState($db, $botId, $tgId, 'await_reg_user', [], true);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "📝 أرسل اسم المستخدم المطلوب (بالإنجليزية من 1 إلى 20 حرفاً):");
             }
         } elseif ($data === 'u_site_in') {
@@ -1751,19 +1772,19 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if ($dbDirty) saveDB($db);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
             } else {
-                setState($db, $botId, $tgId, 'await_site_in_amt', [], $dbDirty);
-                sendMainMenuAndCmd($token, $chatId, $bot, $user, "رصيد البوت: <b>" . number_format($user['balance'] ?? 0) . "</b>\n✍️ أرسل المبلغ:");
+                setState($db, $botId, $tgId, 'await_site_in_amt', [], true);
+                sendMainMenuAndCmd($token, $chatId, $bot, $user, "رصيد البوت: <b>" . number_format((float)($user['balance'] ?? 0)) . "</b>\n✍️ أرسل المبلغ:");
             }
         } elseif ($data === 'u_site_out') {
             if (empty($user['site_username'])) {
                 if ($dbDirty) saveDB($db);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
             } else {
-                setState($db, $botId, $tgId, 'await_site_out_amt', [], $dbDirty);
+                setState($db, $botId, $tgId, 'await_site_out_amt', [], true);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "✍️ أرسل المبلغ المراد سحبه من الموقع:");
             }
         } elseif ($data === 'u_deposit') {
-            setState($db, $botId, $tgId, '', [], $dbDirty);
+            setState($db, $botId, $tgId, '', [], true);
             $depMethods = [];
             foreach ($bot['payment_methods'] ?? [] as $idx => $pm) {
                 if (!empty($pm['active']) && ($pm['type'] ?? 'both') !== 'withdraw') {
@@ -1774,14 +1795,14 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $depMethods[] = [['text' => '🔙 رجوع', 'callback_data' => 'u_home']];
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "💰 <b>شحن رصيد البوت</b>\n💱 سعر الدولار: <b>" . fmtSettingVal($bot['usd_rate'] ?? 150) . "</b>\n\nاختر طريقة الشحن:", ['inline_keyboard' => $depMethods]);
             } else {
-                setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => 'شحن عام', 'pm_rate' => (float)($bot['deposit_bonus_pct'] ?? 0), 'auto_verify' => 0, 'verify_mode' => 'manual', 'api_wallet' => '', 'pm_addr' => '', 'pm_min_amt' => 0], false);
+                setState($db, $botId, $tgId, 'await_deposit_ref', ['pm_name' => 'شحن عام', 'pm_rate' => (float)($bot['deposit_bonus_pct'] ?? 0), 'auto_verify' => 0, 'verify_mode' => 'manual', 'api_wallet' => '', 'pm_addr' => '', 'pm_min_amt' => 0], true);
                 sendMainMenuAndCmd($token, $chatId, $bot, $user, "💰 <b>شحن رصيد البوت</b>\n\nأرسل الآن <b>رقم العملية</b>:");
             }
         } elseif ($data === 'u_withdraw') {
-            setState($db, $botId, $tgId, 'await_withdraw_amount', [], $dbDirty);
-            sendMainMenuAndCmd($token, $chatId, $bot, $user, "💸 رصيدك الحالي: <b>" . number_format($user['balance'] ?? 0) . "</b>\nأقل مبلغ سحب: <b>" . fmtSettingVal($bot['min_withdraw'] ?? 200) . "</b>\nأرسل المبلغ المطلوب سحبه:");
+            setState($db, $botId, $tgId, 'await_withdraw_amount', [], true);
+            sendMainMenuAndCmd($token, $chatId, $bot, $user, "💸 رصيدك الحالي: <b>" . number_format((float)($user['balance'] ?? 0)) . "</b>\nأقل مبلغ سحب: <b>" . fmtSettingVal($bot['min_withdraw'] ?? 200) . "</b>\nأرسل المبلغ المطلوب سحبه:");
         } elseif ($data === 'u_transfer') {
-            setState($db, $botId, $tgId, 'await_transfer_id', [], $dbDirty);
+            setState($db, $botId, $tgId, 'await_transfer_id', [], true);
             sendMainMenuAndCmd($token, $chatId, $bot, $user, "🎁 أرسل <b>آيدي (ID)</b> صديقك في البوت:");
         } elseif ($data === 'u_undo_withdraw') {
             $refunded = false;
@@ -1813,7 +1834,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             if ($dbDirty) saveDB($db);
             sendMainMenuAndCmd($token, $chatId, $bot, $user, "🔥 <b>العروض الحالية</b>\n\n" . ($bot['offers_text'] ?: "🎁 بونص أول شحنة: {$bot['first_deposit_bonus_pct']}%!\n🎁 بونص دائم: {$bot['deposit_bonus_pct']}%!\n💸 كاش باك يومي {$bot['cashback_pct']}%."));
         } elseif ($data === 'u_gift') {
-            setState($db, $botId, $tgId, 'await_gift_code', [], $dbDirty);
+            setState($db, $botId, $tgId, 'await_gift_code', [], true);
             sendMainMenuAndCmd($token, $chatId, $bot, $user, "🎟️ أرسل كود الهدية الآن:");
         } elseif ($data === 'u_referrals') {
             if ($dbDirty) saveDB($db);
@@ -1854,7 +1875,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 }
             }
         } elseif ($data === 'u_support') {
-            setState($db, $botId, $tgId, 'await_support', [], $dbDirty);
+            setState($db, $botId, $tgId, 'await_support', [], true);
             $supUser = trim((string)($bot['support_username'] ?? ''));
             $supNote = $supUser !== '' ? "\nالدعم المباشر: @" . ltrim($supUser, '@') : "";
             sendMainMenuAndCmd($token, $chatId, $bot, $user, "💬 اكتب رسالتك للدعم الفني وسيتم الرد عليك فوراً:{$supNote}");
@@ -1986,40 +2007,43 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         }
         $user = &$db['users'][$uKey];
 
-        if ($text === '/admin' && $isAdmin($tgId)) { setState($db, $botId, $tgId, ''); sendMsg($token, $chatId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>", getAdminMainKeyboard($bot)); exit('OK'); }
+        if ($text === '/admin' && $isAdmin($tgId)) { setState($db, $botId, $tgId, '', [], true); sendMsg($token, $chatId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>", getAdminMainKeyboard($bot)); exit('OK'); }
         if (strpos($text, '/start') === 0) {
-            setState($db, $botId, $tgId, '');
+            setState($db, $botId, $tgId, '', [], true);
             if (empty($bot['is_active']) && !$isAdmin($tgId)) { sendMsg($token, $chatId, $bot['maintenance_msg'] ?: "البوت متوقف حالياً للصيانة 🙏"); exit('OK'); }
-            $bal = number_format($user['balance']);
+            $bal = number_format((float)($user['balance'] ?? 0));
             $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك"));
             sendMsg($token, $chatId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>\n🆔 ID: <code>{$tgId}</code>", getUserMainKeyboard($bot, $user));
             exit('OK');
         }
 
         $state = getState($db, $botId, $tgId);
-        if (!empty($state['step'])) {
-            if ($state['step'] === 'await_admin_stats_days' && $isAdmin($tgId)) {
+        $step = $state['step'] ?? '';
+
+        if ($step !== '') {
+            if ($step === 'await_admin_stats_days' && $isAdmin($tgId)) {
                 $daysNum = (int)preg_replace('/[^\d]/', '', $text);
                 if ($daysNum <= 0) sendMsg($token, $chatId, "❌ أرسل عدد أيام صحيح أكبر من 0:");
-                else { setState($db, $botId, $tgId, ''); sendMsg($token, $chatId, buildMoneyReportText($db, $bot, 'custom_days', $daysNum), getMoneyStatsKeyboard('custom_days', $daysNum)); }
-            } elseif ($state['step'] === 'await_admin_edit_txt' && $isAdmin($tgId)) {
+                else { setState($db, $botId, $tgId, '', [], true); sendMsg($token, $chatId, buildMoneyReportText($db, $bot, 'custom_days', $daysNum), getMoneyStatsKeyboard('custom_days', $daysNum)); }
+            } elseif ($step === 'await_admin_edit_txt' && $isAdmin($tgId)) {
                 $fName = $state['temp']['field'];
                 $bot[$fName] = $text;
                 if ($fName === 'force_channel' && trim($text) !== '') $bot['force_channel_check'] = 1;
-                setState($db, $botId, $tgId, ''); saveDB($db);
+                setState($db, $botId, $tgId, '', [], false); saveDB($db);
                 sendMsg($token, $chatId, "✅ تم تحديث النص بنجاح.", getAdminTextsKeyboard($bot));
-            } elseif ($state['step'] === 'await_admin_rename_btn' && $isAdmin($tgId)) {
+            } elseif ($step === 'await_admin_rename_btn' && $isAdmin($tgId)) {
                 $bIdx = (int)$state['temp']['idx'];
-                if (isset($bot['user_buttons'][$bIdx])) { $bot['user_buttons'][$bIdx]['label'] = $text; saveDB($db); }
-                setState($db, $botId, $tgId, '');
+                if (isset($bot['user_buttons'][$bIdx])) { $bot['user_buttons'][$bIdx]['label'] = $text; }
+                setState($db, $botId, $tgId, '', [], false); saveDB($db);
                 sendMsg($token, $chatId, "✅ تم تغيير اسم الزر إلى: <b>" . htmlspecialchars($text) . "</b>", getAdminMainKeyboard($bot));
-            } elseif ($state['step'] === 'await_admin_set_num' && $isAdmin($tgId)) {
-                if (!is_numeric($text)) sendMsg($token, $chatId, "❌ أرسل رقماً صحيحاً:");
-                else { $bot[$state['temp']['field']] = (float)$text; setState($db, $botId, $tgId, ''); saveDB($db); sendMsg($token, $chatId, "✅ تم تحديث القيمة.", getAdminSettingsKeyboard($bot)); }
-            } elseif ($state['step'] === 'await_admin_pm_name' && $isAdmin($tgId)) {
-                setState($db, $botId, $tgId, 'await_admin_pm_addr', ['type' => $state['temp']['type'], 'name' => $text]);
+            } elseif ($step === 'await_admin_set_num' && $isAdmin($tgId)) {
+                $numVal = parseUserAmount($text);
+                if ($numVal === null && $text !== '0') sendMsg($token, $chatId, "❌ أرسل رقماً صحيحاً:");
+                else { $bot[$state['temp']['field']] = ($text === '0') ? 0.0 : $numVal; setState($db, $botId, $tgId, '', [], false); saveDB($db); sendMsg($token, $chatId, "✅ تم تحديث القيمة.", getAdminSettingsKeyboard($bot)); }
+            } elseif ($step === 'await_admin_pm_name' && $isAdmin($tgId)) {
+                setState($db, $botId, $tgId, 'await_admin_pm_addr', ['type' => $state['temp']['type'], 'name' => $text], true);
                 sendMsg($token, $chatId, "📥 أرسل رقم / عنوان الاستلام للزبون:");
-            } elseif ($state['step'] === 'await_admin_pm_addr' && $isAdmin($tgId)) {
+            } elseif ($step === 'await_admin_pm_addr' && $isAdmin($tgId)) {
                 $pmType = $state['temp']['type']; $pmName = $state['temp']['name'];
                 $bot['payment_methods'][] = [
                     'name' => $pmName, 'address' => $text, 'type' => $pmType,
@@ -2027,70 +2051,85 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     'verify_mode' => 'manual', 'api_wallet' => $text,
                     'qr_image' => buildQrImageUrl($text), 'instructions' => 'ادخل رقم العملية فقط.', 'active' => 1
                 ];
-                setState($db, $botId, $tgId, ''); saveDB($db);
+                setState($db, $botId, $tgId, '', [], false); saveDB($db);
                 sendMsg($token, $chatId, "✅ تم إضافة الطريقة <b>" . htmlspecialchars($pmName) . "</b>.", getAdminMainKeyboard($bot));
-            } elseif ($state['step'] === 'await_admin_new_gift' && $isAdmin($tgId)) {
+            } elseif ($step === 'await_admin_new_gift' && $isAdmin($tgId)) {
                 $parts = preg_split('/\s+/', $text);
-                if (count($parts) >= 2 && is_numeric($parts[1])) {
-                    $db['gift_codes'][] = ['id' => $db['next_gift_id']++, 'bot_id' => $botId, 'code' => strtoupper(trim($parts[0])), 'amount' => (float)$parts[1], 'max_uses' => isset($parts[2]) && is_numeric($parts[2]) ? max(1, (int)$parts[2]) : 1, 'used_count' => 0];
-                    setState($db, $botId, $tgId, ''); saveDB($db);
+                $gAmt = isset($parts[1]) ? parseUserAmount($parts[1]) : null;
+                if (count($parts) >= 2 && $gAmt !== null) {
+                    $db['gift_codes'][] = ['id' => $db['next_gift_id']++, 'bot_id' => $botId, 'code' => strtoupper(trim($parts[0])), 'amount' => $gAmt, 'max_uses' => isset($parts[2]) && is_numeric($parts[2]) ? max(1, (int)$parts[2]) : 1, 'used_count' => 0];
+                    setState($db, $botId, $tgId, '', [], false); saveDB($db);
                     sendMsg($token, $chatId, "✅ تم إنشاء كود الهدية.", getAdminMainKeyboard($bot));
                 } else sendMsg($token, $chatId, "❌ الصيغة: <code>الكود المبلغ العدد</code>");
-            } elseif ($state['step'] === 'await_admin_check_user' && $isAdmin($tgId)) {
-                setState($db, $botId, $tgId, '');
+            } elseif ($step === 'await_admin_check_user' && $isAdmin($tgId)) {
+                setState($db, $botId, $tgId, '', [], true);
                 $tKey = "{$botId}_{$text}";
                 if (!isset($db['users'][$tKey])) sendMsg($token, $chatId, "❌ المستخدم غير موجود.");
                 else {
                     $tu = $db['users'][$tKey];
-                    sendMsg($token, $chatId, "👤 <b>فحص مستخدم</b>\n🆔 <code>{$tu['tg_id']}</code>\n💰 الرصيد: <b>" . number_format($tu['balance']) . "</b>\n🎮 الحساب: <code>" . htmlspecialchars($tu['site_username'] ?: '-') . "</code>");
+                    sendMsg($token, $chatId, "👤 <b>فحص مستخدم</b>\n🆔 <code>{$tu['tg_id']}</code>\n💰 الرصيد: <b>" . number_format((float)$tu['balance']) . "</b>\n🎮 الحساب: <code>" . htmlspecialchars($tu['site_username'] ?: '-') . "</code>");
                 }
-            } elseif ($state['step'] === 'await_admin_broadcast' && $isAdmin($tgId)) {
-                setState($db, $botId, $tgId, ''); $c = 0;
+            } elseif ($step === 'await_admin_broadcast' && $isAdmin($tgId)) {
+                setState($db, $botId, $tgId, '', [], true); $c = 0;
                 foreach ($db['users'] as $u) if ($u['bot_id'] == $botId) { sendMsg($token, $u['tg_id'], $text); $c++; }
                 sendMsg($token, $chatId, "✅ تم إرسال الإذاعة إلى <b>{$c}</b> مستخدم.");
-            } elseif ($state['step'] === 'await_reg_user') {
+            } elseif ($step === 'await_reg_user') {
                 $cleanUser = preg_replace('/[^a-zA-Z0-9_]/', '', $text);
                 if (strlen($cleanUser) < 1 || strlen($cleanUser) > 20) sendMsg($token, $chatId, "❌ اسم المستخدم بالإنجليزية (1 إلى 20 حرفاً):");
-                else { setState($db, $botId, $tgId, 'await_reg_pass', ['username' => $cleanUser . ($bot['user_suffix'] ?? '')]); sendMsg($token, $chatId, "🔐 أرسل كلمة المرور:"); }
-            } elseif ($state['step'] === 'await_reg_pass') {
+                else { setState($db, $botId, $tgId, 'await_reg_pass', ['username' => $cleanUser . ($bot['user_suffix'] ?? '')], true); sendMsg($token, $chatId, "🔐 أرسل كلمة المرور:"); }
+            } elseif ($step === 'await_reg_pass') {
                 if (strlen($text) < 3) sendMsg($token, $chatId, "❌ كلمة المرور قصيرة جداً:");
                 else {
                     $newUsername = $state['temp']['username']; $newPassword = $text;
                     $dom = trim((string)($bot['player_email_domain'] ?? 'player.local')) ?: 'player.local';
                     sendMsg($token, $chatId, "⏳ جاري إنشاء الحساب...");
                     $res = siteBridgeAction($bot, 'register_player', ['login' => $newUsername, 'password' => $newPassword, 'email_domain' => $dom], $db, 'إنشاء حساب موقع');
-                    setState($db, $botId, $tgId, '');
+                    setState($db, $botId, $tgId, '', [], false);
                     if (!empty($res['ok'])) {
                         $user['site_username'] = $newUsername; $user['site_password'] = $newPassword; $user['site_player_id'] = (string)($res['player_id'] ?? '');
                         saveDB($db);
                         sendMsg($token, $chatId, "✅ تم إنشاء حسابك: <code>{$newUsername}</code>\n🔐 كلمة السر: <code>" . htmlspecialchars($newPassword) . "</code>", getUserMainKeyboard($bot, $user));
                         sendGroupAlert($db, $bot, 'group_new_accounts', "🎮 <b>حساب إيشانسي جديد</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🔑 <code>{$newUsername}</code>");
-                    } else sendMsg($token, $chatId, "❌ تعذر إنشاء الحساب: " . htmlspecialchars((string)($res['error'] ?? '')), getUserMainKeyboard($bot, $user));
+                    } else {
+                        saveDB($db);
+                        sendMsg($token, $chatId, "❌ تعذر إنشاء الحساب: " . htmlspecialchars((string)($res['error'] ?? '')), getUserMainKeyboard($bot, $user));
+                    }
                 }
-            } elseif ($state['step'] === 'await_site_in_amt') {
-                $amt = (float)$text; $minSiteIn = (float)($bot['min_site_deposit'] ?? 0);
-                if ($amt <= 0 || $amt < $minSiteIn) sendMsg($token, $chatId, "⚠️ أرسل مبلغاً صحيحاً");
-                else { setState($db, $botId, $tgId, ''); siteDepositFromBot($db, $bot, $user, $botId, $chatId, $tgId, $fullName, $amt); }
-            } elseif ($state['step'] === 'await_site_out_amt') {
-                $amt = (float)$text;
-                if ($amt <= 0) sendMsg($token, $chatId, "⚠️ أرسل مبلغاً صحيحاً");
-                else { setState($db, $botId, $tgId, ''); siteWithdrawToBot($db, $bot, $user, $botId, $chatId, $tgId, $fullName, $amt); }
-            } elseif ($state['step'] === 'await_transfer_id') {
+            } elseif ($step === 'await_site_in_amt') {
+                $amt = parseUserAmount($text);
+                $minSiteIn = (float)($bot['min_site_deposit'] ?? 0);
+                if ($amt === null || $amt < $minSiteIn) {
+                    sendMsg($token, $chatId, "⚠️ أرسل مبلغاً صحيحاً (الحد الأدنى: " . fmtSettingVal($minSiteIn) . ")");
+                } else {
+                    setState($db, $botId, $tgId, '', [], false);
+                    siteDepositFromBot($db, $bot, $user, $botId, $chatId, $tgId, $fullName, $amt);
+                }
+            } elseif ($step === 'await_site_out_amt') {
+                $amt = parseUserAmount($text);
+                if ($amt === null) {
+                    sendMsg($token, $chatId, "⚠️ أرسل مبلغاً صحيحاً");
+                } else {
+                    setState($db, $botId, $tgId, '', [], false);
+                    siteWithdrawToBot($db, $bot, $user, $botId, $chatId, $tgId, $fullName, $amt);
+                }
+            } elseif ($step === 'await_transfer_id') {
                 $targetKey = "{$botId}_{$text}";
                 if ($text == $tgId || !isset($db['users'][$targetKey])) sendMsg($token, $chatId, "❌ لم يتم العثور على مستخدم بهذا الآيدي في البوت.");
-                else { setState($db, $botId, $tgId, 'await_transfer_amt', ['target' => $text]); sendMsg($token, $chatId, "💵 أرسل المبلغ الذي تريد إهداءه للمستخدم <code>{$text}</code>:"); }
-            } elseif ($state['step'] === 'await_transfer_amt') {
-                $amt = (float)$text; $targetId = $state['temp']['target']; $targetKey = "{$botId}_{$targetId}";
-                if ($amt <= 0 || $amt > $user['balance']) sendMsg($token, $chatId, "❌ رصيدك غير كافٍ.");
+                else { setState($db, $botId, $tgId, 'await_transfer_amt', ['target' => $text], true); sendMsg($token, $chatId, "💵 أرسل المبلغ الذي تريد إهداءه للمستخدم <code>{$text}</code>:"); }
+            } elseif ($step === 'await_transfer_amt') {
+                $amt = parseUserAmount($text);
+                $targetId = $state['temp']['target']; $targetKey = "{$botId}_{$targetId}";
+                if ($amt === null || $amt > (float)($user['balance'] ?? 0)) sendMsg($token, $chatId, "❌ رصيدك غير كافٍ.");
                 else {
                     $feePct = (float)($bot['transfer_fee_pct'] ?? 0);
-                    $netToTarget = $amt - ($amt * ($feePct / 100));
-                    $user['balance'] -= $amt; $db['users'][$targetKey]['balance'] += $netToTarget;
-                    setState($db, $botId, $tgId, ''); saveDB($db);
+                    $netToTarget = round($amt - ($amt * ($feePct / 100)), 2);
+                    $user['balance'] = round((float)($user['balance'] ?? 0) - $amt, 2);
+                    $db['users'][$targetKey]['balance'] = round((float)($db['users'][$targetKey]['balance'] ?? 0) + $netToTarget, 2);
+                    setState($db, $botId, $tgId, '', [], false); saveDB($db);
                     sendMsg($token, $chatId, "✅ تم إهداء <b>" . fmtSettingVal($netToTarget) . "</b> إلى <code>{$targetId}</code> بنجاح!", getUserMainKeyboard($bot, $user));
                     sendMsg($token, $targetId, "🎁 وصلك إهداء بقيمة <b>" . fmtSettingVal($netToTarget) . "</b> من المستخدم <code>{$tgId}</code>!");
                 }
-            } elseif ($state['step'] === 'await_deposit_ref') {
+            } elseif ($step === 'await_deposit_ref') {
                 $refClean = trim($text);
                 $pmName = $state['temp']['pm_name'] ?? 'شحن'; $pmRate = $state['temp']['pm_rate'] ?? null;
                 $autoVerify = !empty($state['temp']['auto_verify']) ? 1 : 0; $verifyMode = $state['temp']['verify_mode'] ?? 'manual';
@@ -2101,57 +2140,61 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     if (!empty($chk['verified']) && (float)$chk['amount'] >= $pmMinAmt) {
                         $amt = (float)$chk['amount'];
                         $bonusPct = empty($user['deposits_count']) ? (float)($bot['first_deposit_bonus_pct'] ?? 0) : (($pmRate !== null && $pmRate !== '') ? (float)$pmRate : (float)($bot['deposit_bonus_pct'] ?? 0));
-                        $net = $amt + ($amt * ($bonusPct / 100));
+                        $net = round($amt + ($amt * ($bonusPct / 100)), 2);
                         $txId = $db['next_tx_id']++;
                         $db['deposit_refs'][] = "{$botId}_" . strtolower($refClean);
-                        $user['balance'] += $net; $user['deposits_count'] = ($user['deposits_count'] ?? 0) + 1;
+                        $user['balance'] = round((float)($user['balance'] ?? 0) + $net, 2);
+                        $user['deposits_count'] = ($user['deposits_count'] ?? 0) + 1;
                         $db['transactions'][] = ['id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName, 'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode, 'auto_verify' => 1, 'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct, 'ref_number' => $refClean, 'status' => 'approved', 'date' => date('Y-m-d H:i')];
-                        setState($db, $botId, $tgId, ''); saveDB($db);
+                        setState($db, $botId, $tgId, '', [], false); saveDB($db);
                         sendMsg($token, $chatId, "✅ تم قبول الحوالة تلقائياً (#{$txId})! المضاف: <b>" . number_format($net) . "</b>", getUserMainKeyboard($bot, $user));
                     } else {
                         $txId = $db['next_tx_id']++;
                         $db['transactions'][] = ['id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName, 'type' => 'deposit', 'method_name' => $pmName, 'provider' => $verifyMode, 'auto_verify' => 1, 'amount' => 0, 'net_amount' => 0, 'ref_number' => $refClean, 'status' => 'rejected', 'date' => date('Y-m-d H:i')];
-                        setState($db, $botId, $tgId, ''); saveDB($db);
+                        setState($db, $botId, $tgId, '', [], false); saveDB($db);
                         sendMsg($token, $chatId, "❌ تم رفض الطلب تلقائياً (#{$txId}).", getUserMainKeyboard($bot, $user));
                     }
                 } else {
-                    setState($db, $botId, $tgId, 'await_deposit_amt', ['ref' => $refClean, 'pm_name' => $pmName, 'pm_rate' => $pmRate, 'auto_verify' => $autoVerify, 'verify_mode' => $verifyMode, 'pm_min_amt' => $pmMinAmt]);
+                    setState($db, $botId, $tgId, 'await_deposit_amt', ['ref' => $refClean, 'pm_name' => $pmName, 'pm_rate' => $pmRate, 'auto_verify' => $autoVerify, 'verify_mode' => $verifyMode, 'pm_min_amt' => $pmMinAmt], true);
                     sendMsg($token, $chatId, "💵 أرسل المبلغ الذي قمت بتحويله:");
                 }
-            } elseif ($state['step'] === 'await_deposit_amt') {
-                $amt = (float)$text; $pmMinAmt = (float)($state['temp']['pm_min_amt'] ?? ($bot['min_deposit'] ?? 0));
-                if ($amt <= 0 || $amt < $pmMinAmt) sendMsg($token, $chatId, "❌ المبلغ أقل من الحد الأدنى (" . fmtSettingVal($pmMinAmt) . ").");
+            } elseif ($step === 'await_deposit_amt') {
+                $amt = parseUserAmount($text);
+                $pmMinAmt = (float)($state['temp']['pm_min_amt'] ?? ($bot['min_deposit'] ?? 0));
+                if ($amt === null || $amt < $pmMinAmt) sendMsg($token, $chatId, "❌ المبلغ أقل من الحد الأدنى (" . fmtSettingVal($pmMinAmt) . ").");
                 else {
                     $ref = $state['temp']['ref']; $pmName = $state['temp']['pm_name'] ?? 'شحن'; $pmRate = $state['temp']['pm_rate'] ?? null;
                     $bonusPct = empty($user['deposits_count']) ? (float)($bot['first_deposit_bonus_pct'] ?? 0) : (($pmRate !== null && $pmRate !== '') ? (float)$pmRate : (float)($bot['deposit_bonus_pct'] ?? 0));
-                    $net = $amt + ($amt * ($bonusPct / 100)); $txId = $db['next_tx_id']++;
+                    $net = round($amt + ($amt * ($bonusPct / 100)), 2); $txId = $db['next_tx_id']++;
                     $db['deposit_refs'][] = "{$botId}_" . strtolower($ref);
                     $db['transactions'][] = ['id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName, 'type' => 'deposit', 'method_name' => $pmName, 'amount' => $amt, 'net_amount' => $net, 'bonus_pct' => $bonusPct, 'ref_number' => $ref, 'status' => 'pending', 'date' => date('Y-m-d H:i')];
-                    setState($db, $botId, $tgId, ''); saveDB($db);
+                    setState($db, $botId, $tgId, '', [], false); saveDB($db);
                     sendMsg($token, $chatId, "⏳ تم إرسال طلب الإيداع رقم <b>#{$txId}</b> للمراجعة.", getUserMainKeyboard($bot, $user));
                     sendGroupAlert($db, $bot, 'group_shamcash', "📥 <b>طلب إيداع #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 <b>" . number_format($amt) . "</b>\n🧾 <code>{$ref}</code>", ['inline_keyboard' => [[['text' => '✅ قبول', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض', 'callback_data' => "reject_tx_{$txId}"]]]]);
                 }
-            } elseif ($state['step'] === 'await_withdraw_amount') {
-                $amt = (float)$text; $minWit = (float)($bot['min_withdraw'] ?? 0);
-                if ($amt <= 0 || $amt < $minWit || $amt > $user['balance']) sendMsg($token, $chatId, "❌ رصيدك غير كافٍ أو أقل من الحد الأدنى.");
-                else { setState($db, $botId, $tgId, 'await_withdraw_wallet', ['amt' => $amt]); sendMsg($token, $chatId, "💳 أرسل رقم المحفظة / الحساب لاستلام السحب:"); }
-            } elseif ($state['step'] === 'await_withdraw_wallet') {
+            } elseif ($step === 'await_withdraw_amount') {
+                $amt = parseUserAmount($text);
+                $minWit = (float)($bot['min_withdraw'] ?? 0);
+                if ($amt === null || $amt < $minWit || $amt > (float)($user['balance'] ?? 0)) sendMsg($token, $chatId, "❌ رصيدك غير كافٍ أو أقل من الحد الأدنى.");
+                else { setState($db, $botId, $tgId, 'await_withdraw_wallet', ['amt' => $amt], true); sendMsg($token, $chatId, "💳 أرسل رقم المحفظة / الحساب لاستلام السحب:"); }
+            } elseif ($step === 'await_withdraw_wallet') {
                 $amt = (float)$state['temp']['amt']; $feePct = (float)($bot['withdraw_fee_pct'] ?? 0);
-                $net = $amt - ($amt * ($feePct / 100)); $txId = $db['next_tx_id']++;
-                $user['balance'] -= $amt; $user['last_bot_withdraw_ts'] = time();
+                $net = round($amt - ($amt * ($feePct / 100)), 2); $txId = $db['next_tx_id']++;
+                $user['balance'] = round((float)($user['balance'] ?? 0) - $amt, 2);
+                $user['last_bot_withdraw_ts'] = time();
                 $db['transactions'][] = ['id' => $txId, 'bot_id' => $botId, 'tg_id' => $tgId, 'user_name' => $fullName, 'type' => 'withdraw', 'amount' => $amt, 'net_amount' => $net, 'wallet' => $text, 'status' => 'pending', 'date' => date('Y-m-d H:i')];
-                setState($db, $botId, $tgId, ''); saveDB($db);
+                setState($db, $botId, $tgId, '', [], false); saveDB($db);
                 sendMsg($token, $chatId, "🧾 تم تسجيل طلب السحب <b>#{$txId}</b> بمبلغ صافي <b>" . number_format($net) . "</b>.", getUserMainKeyboard($bot, $user));
                 sendGroupAlert($db, $bot, 'group_withdraws', "📤 <b>طلب سحب #{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n💰 الصافي: <b>" . number_format($net) . "</b>\n💳 <code>{$text}</code>", ['inline_keyboard' => [[['text' => '✅ تم التحويل', 'callback_data' => "approve_tx_{$txId}"], ['text' => '❌ رفض وإرجاع', 'callback_data' => "reject_tx_{$txId}"]]]]);
-            } elseif ($state['step'] === 'await_gift_code') {
+            } elseif ($step === 'await_gift_code') {
                 $ok = false;
                 foreach ($db['gift_codes'] as &$g) {
                     if ($g['bot_id'] == $botId && strcasecmp($g['code'], $text) === 0 && $g['used_count'] < $g['max_uses']) { $g['used_count']++; $user['balance'] += $g['amount']; $ok = $g['amount']; break; }
                 }
-                setState($db, $botId, $tgId, ''); saveDB($db);
+                setState($db, $botId, $tgId, '', [], false); saveDB($db);
                 sendMsg($token, $chatId, $ok ? "🎉 تمت إضافة <b>" . number_format($ok) . "</b> لرصيدك!" : "❌ الكود غير صالح أو منتهي.", getUserMainKeyboard($bot, $user));
-            } elseif ($state['step'] === 'await_support') {
-                setState($db, $botId, $tgId, '');
+            } elseif ($step === 'await_support') {
+                setState($db, $botId, $tgId, '', [], true);
                 sendGroupAlert($db, $bot, 'group_support', "💬 <b>رسالة دعم</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n\n{$text}");
                 sendMsg($token, $chatId, "✅ تم إرسال رسالتك للدعم الفني.", getUserMainKeyboard($bot, $user));
             }
@@ -2160,6 +2203,9 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     exit('OK');
 }
 
+// =========================================================================
+// 5. مصادقة اللوحة الخارجية + النماذج (POST)
+// =========================================================================
 $expectedToken = hash_hmac('sha256', ADMIN_EMAIL . '|' . ADMIN_PASS, AUTH_SECRET);
 if (isset($_GET['logout'])) { setcookie('admin_auth', '', time() - 3600, '/', '', true, true); header("Location: " . BASE_URL); exit; }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['login'])) {
@@ -2882,14 +2928,24 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                 <div class="card">
                     <h3>المستخدمين</h3>
                     <table>
-                        <tr><th>المستخدم</th><th>حساب الموقع</th><th>الرصيد</th><th>إجراء</th></tr>
+                        <tr><th>المستخدم</th><th>حساب الموقع / كلمة السر</th><th>الرصيد</th><th>تعديل الرصيد</th><th>حساب الموقع</th></tr>
                         <?php foreach ($db['users'] as $uk => $u): if($u['bot_id']!=$b['id']) continue; ?>
                             <tr>
                                 <td><?= htmlspecialchars($u['full_name']) ?><br><small style="color:var(--muted);"><?= $u['tg_id'] ?></small></td>
-                                <td><code><?= htmlspecialchars($u['site_username'] ?: '-') ?></code></td>
-                                <td><b><?= number_format($u['balance']) ?></b></td>
                                 <td>
-                                    <form method="POST" style="display:flex; gap:4px; margin:0;"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><input type="hidden" name="u_key" value="<?= htmlspecialchars($uk) ?>"><input type="number" name="new_bal" value="<?= $u['balance'] ?>" style="width:85px; margin:0; padding:5px;"><button name="update_user_bal" class="btn btn-sm">حفظ</button></form>
+                                    <code><?= htmlspecialchars($u['site_username'] ?: '-') ?></code>
+                                    <?php if (!empty($u['site_password'])): ?>
+                                        <br><small style="color:var(--muted);">🔐 <code><?= htmlspecialchars($u['site_password']) ?></code></small>
+                                    <?php endif; ?>
+                                </td>
+                                <td><b><?= number_format((float)$u['balance']) ?></b></td>
+                                <td>
+                                    <form method="POST" style="display:flex; gap:4px; margin:0;"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><input type="hidden" name="u_key" value="<?= htmlspecialchars($uk) ?>"><input type="number" step="0.01" name="new_bal" value="<?= $u['balance'] ?>" style="width:90px; margin:0; padding:5px;"><button name="update_user_bal" class="btn btn-sm">حفظ</button></form>
+                                </td>
+                                <td>
+                                    <?php if (!empty($u['site_username'])): ?>
+                                        <form method="POST" style="margin:0;"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><input type="hidden" name="u_key" value="<?= htmlspecialchars($uk) ?>"><button name="clear_user_site" class="btn btn-red btn-sm">حذف</button></form>
+                                    <?php else: ?><span style="color:var(--muted);">-</span><?php endif; ?>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
@@ -2899,13 +2955,14 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
                 <div class="card">
                     <h3>⏳ الطلبات المعلقة</h3>
                     <table>
-                        <tr><th>#</th><th>النوع</th><th>المستخدم</th><th>المبلغ</th><th>إجراء</th></tr>
+                        <tr><th>#</th><th>النوع</th><th>المستخدم</th><th>المبلغ</th><th>التفاصيل</th><th>إجراء</th></tr>
                         <?php foreach (array_reverse($db['transactions']) as $t): if($t['bot_id']!=$b['id'] || $t['status']!='pending') continue; ?>
                             <tr>
                                 <td>#<?= $t['id'] ?></td>
                                 <td><?= htmlspecialchars($t['type']) ?></td>
                                 <td><?= htmlspecialchars($t['user_name'] ?? $t['tg_id']) ?></td>
-                                <td><b><?= number_format($t['amount']) ?></b></td>
+                                <td><b><?= number_format((float)$t['amount']) ?></b></td>
+                                <td><code><?= htmlspecialchars($t['ref_number'] ?? ($t['wallet'] ?? (!empty($t['needs_site_check']) ? '⚠️ تأكد من الموقع قبل القبول' : '-'))) ?></code></td>
                                 <td><form method="POST" style="display:flex; gap:4px; margin:0;"><input type="hidden" name="tx_id" value="<?= $t['id'] ?>"><button name="web_tx_action" value="approve" class="btn btn-sm">✅ قبول</button><button name="web_tx_action" value="reject" class="btn btn-red btn-sm">❌ رفض</button></form></td>
                             </tr>
                         <?php endforeach; ?>
@@ -2918,13 +2975,14 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
             <div class="card">
                 <h3>⏳ كل الطلبات المعلقة</h3>
                 <table>
-                    <tr><th>#</th><th>النوع</th><th>المستخدم</th><th>المبلغ</th><th>إجراء</th></tr>
+                    <tr><th>#</th><th>النوع</th><th>المستخدم</th><th>المبلغ</th><th>التفاصيل</th><th>إجراء</th></tr>
                     <?php foreach (array_reverse($db['transactions']) as $t): if($t['status']!='pending') continue; ?>
                         <tr>
                             <td>#<?= $t['id'] ?></td>
                             <td><?= htmlspecialchars($t['type']) ?></td>
                             <td><?= htmlspecialchars($t['user_name'] ?? $t['tg_id']) ?></td>
-                            <td><b><?= number_format($t['amount']) ?></b></td>
+                            <td><b><?= number_format((float)$t['amount']) ?></b></td>
+                            <td><code><?= htmlspecialchars($t['ref_number'] ?? ($t['wallet'] ?? (!empty($t['needs_site_check']) ? '⚠️ تأكد من الموقع قبل القبول' : '-'))) ?></code></td>
                             <td><form method="POST" style="display:flex; gap:4px; margin:0;"><input type="hidden" name="tx_id" value="<?= $t['id'] ?>"><button name="web_tx_action" value="approve" class="btn btn-sm">✅ قبول</button><button name="web_tx_action" value="reject" class="btn btn-red btn-sm">❌ رفض</button></form></td>
                         </tr>
                     <?php endforeach; ?>
@@ -2935,7 +2993,7 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
             <?php foreach ($db['bots'] as $b): ?>
                 <div class="card">
                     <b><?= htmlspecialchars($b['name']) ?></b><br>
-                    <small style="color:var(--muted);">الكاشيرة: <code><?= htmlspecialchars($b['cashier_user'] ?: 'غير مربوط') ?></code> • الرابط: <code><?= htmlspecialchars($b['cashier_url']) ?></code></small>
+                    <small style="color:var(--muted);">الكاشيرة: <code><?= htmlspecialchars($b['cashier_user'] ?: 'غير مربوط') ?></code> • الرابط: <code><?= htmlspecialchars($b['cashier_url']) ?></code> • لوحة البوت: <code><?= htmlspecialchars(BASE_URL . "?page=bot&id=" . $b['id'] . "&sub_key=" . $b['sub_panel_token']) ?></code></small>
                 </div>
             <?php endforeach; ?>
 
