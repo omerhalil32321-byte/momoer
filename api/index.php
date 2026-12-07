@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: جميع الميزات والإعدادات + استجابة فورية للأزرار + تأكد 3 مرات عند الانقطاع + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة: قراءة رصيد الكاشيرة قبل وبعد الشحن والسحب + حذف أدمن من اللوحة الخارجية + إذاعة (نص/صورة/فيديو) مع تأكيد قبل الإرسال + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -371,7 +371,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + الكروبات + الإحصائيات + فحص اللاعبين + الكاشيرة
+// 3. دوال تلغرام + الإذاعة (نص / صورة / فيديو) + الكروبات + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -381,7 +381,7 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
         CURLOPT_CONNECTTIMEOUT => 1.0,
-        CURLOPT_TIMEOUT => 2.0
+        CURLOPT_TIMEOUT => 2.5
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -409,6 +409,86 @@ function sendPhotoMsg($token, $chat_id, $photo, $caption = '', $kb = null) {
     }
     if ($kb) $data['reply_markup'] = $kb;
     return tgReq($token, 'sendPhoto', $data);
+}
+
+function sendVideoMsg($token, $chat_id, $video, $caption = '', $kb = null) {
+    $data = ['chat_id' => $chat_id, 'video' => $video];
+    if ($caption !== '') {
+        $data['caption'] = $caption;
+        $data['parse_mode'] = 'HTML';
+    }
+    if ($kb) $data['reply_markup'] = $kb;
+    return tgReq($token, 'sendVideo', $data);
+}
+
+function sendMediaFileToChat($token, $chatId, $mediaType, $mediaPathOrUrl, $caption = '', $kb = null) {
+    $val = trim((string)$mediaPathOrUrl);
+    if ($mediaType === 'video') {
+        if ($val !== '' && file_exists($val)) {
+            $post = ['chat_id' => $chatId, 'video' => new CURLFile($val)];
+            if ($caption !== '') { $post['caption'] = $caption; $post['parse_mode'] = 'HTML'; }
+            if ($kb) $post['reply_markup'] = json_encode($kb);
+            $ch = curl_init("https://api.telegram.org/bot{$token}/sendVideo");
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => $post, CURLOPT_CONNECTTIMEOUT => 2.0, CURLOPT_TIMEOUT => 12.0]);
+            $res = curl_exec($ch); curl_close($ch);
+            return json_decode($res, true);
+        }
+        return sendVideoMsg($token, $chatId, $val, $caption, $kb);
+    }
+
+    if ($mediaType === 'photo') {
+        if (preg_match('/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/', $val, $b64m)) {
+            $ext = preg_replace('/[^a-zA-Z0-9]/', '', $b64m[1]) ?: 'png';
+            $tmpFile = sys_get_temp_dir() . "/bc_img_" . md5($val . microtime(true)) . ".{$ext}";
+            file_put_contents($tmpFile, base64_decode($b64m[2]));
+            $post = ['chat_id' => $chatId, 'photo' => new CURLFile($tmpFile)];
+            if ($caption !== '') { $post['caption'] = $caption; $post['parse_mode'] = 'HTML'; }
+            if ($kb) $post['reply_markup'] = json_encode($kb);
+            $ch = curl_init("https://api.telegram.org/bot{$token}/sendPhoto");
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => $post, CURLOPT_CONNECTTIMEOUT => 1.5, CURLOPT_TIMEOUT => 8.0]);
+            $res = curl_exec($ch); curl_close($ch);
+            @unlink($tmpFile);
+            return json_decode($res, true);
+        }
+        if ($val !== '' && file_exists($val)) {
+            $post = ['chat_id' => $chatId, 'photo' => new CURLFile($val)];
+            if ($caption !== '') { $post['caption'] = $caption; $post['parse_mode'] = 'HTML'; }
+            if ($kb) $post['reply_markup'] = json_encode($kb);
+            $ch = curl_init("https://api.telegram.org/bot{$token}/sendPhoto");
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => $post, CURLOPT_CONNECTTIMEOUT => 1.5, CURLOPT_TIMEOUT => 8.0]);
+            $res = curl_exec($ch); curl_close($ch);
+            return json_decode($res, true);
+        }
+        return sendPhotoMsg($token, $chatId, $val, $caption, $kb);
+    }
+
+    return sendMsg($token, $chatId, $caption, $kb);
+}
+
+function executeBroadcastJob(&$db, $bot, $bcDraft) {
+    $botId = $bot['id'];
+    $token = $bot['token'];
+    $mType = $bcDraft['type'] ?? 'text';
+    $mVal  = trim((string)($bcDraft['media'] ?? ''));
+    $txt   = trim((string)($bcDraft['text'] ?? ''));
+
+    $sent = 0;
+    foreach ($db['users'] as $u) {
+        if (($u['bot_id'] ?? 0) != $botId) continue;
+        $uid = $u['tg_id'];
+        if ($mType === 'photo' && $mVal !== '') {
+            sendMediaFileToChat($token, $uid, 'photo', $mVal, $txt);
+        } elseif ($mType === 'video' && $mVal !== '') {
+            sendMediaFileToChat($token, $uid, 'video', $mVal, $txt);
+        } else {
+            if ($txt !== '') sendMsg($token, $uid, $txt);
+        }
+        $sent++;
+    }
+    if (!empty($bcDraft['temp_file']) && file_exists($bcDraft['temp_file'])) {
+        @unlink($bcDraft['temp_file']);
+    }
+    return $sent;
 }
 
 function sendMethodCardToUser($token, $chatId, $pm, $caption) {
@@ -996,14 +1076,17 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
     $user['balance'] = round($curBal - $botAmt, 2);
     saveDB($db);
 
-    // 2) رسالة جاري + تنفيذ الشحن مع التأكد 3 مرات عند الانقطاع
+    // 2) رسالة جاري + قراءة رصيد الكاشيرة قبل العملية
     sendMsg($token, $chatId, "⏳ جاري شحن حسابك...");
+    $beforeCashier = siteReadAgentWallet($bot, $db);
 
+    // 3) حساب المبلغ على الموقع
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($rate <= 0) $rate = 1;
     $siteAmt = round($botAmt * $rate, 2);
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
 
+    // 4) الشحن مع التحقق (3 مرات عند الانقطاع)
     $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع', 30);
     if (!empty($moveRes['ok'])) {
         $db['transactions'][] = [
@@ -1012,7 +1095,8 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         ];
         saveDB($db);
         sendMsg($token, $chatId, "✅ تم شحن حسابك على الموقع بمبلغ " . fmtSettingVal($siteAmt), getUserMainKeyboard($bot, $user));
-        sendGroupAlert($db, $bot, 'group_site_ops', "⬆️ تعبئة حساب موقع (تلقائي)\n👤 {$fullName} — <code>{$tgId}</code>\n🆔 <code>{$user['site_username']}</code>\n💵 " . fmtSettingVal($siteAmt));
+        $afterCashier = siteReadAgentWallet($bot, $db);
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬆️ تعبئة حساب موقع (تلقائي)\n👤 {$fullName} — <code>{$tgId}</code>\n🆔 <code>{$user['site_username']}</code>\n💵 " . fmtSettingVal($siteAmt) . formatCashLine($beforeCashier, $afterCashier));
         return;
     }
 
@@ -1055,6 +1139,7 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
     $netToBot = round($gross - $siteFee, 2);
 
     sendMsg($token, $chatId, "⏳ جاري السحب من حسابك...");
+    $beforeCashier = siteReadAgentWallet($bot, $db);
 
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
     $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => -abs((float)$siteAmt)], $db, 'سحب موقع', 30);
@@ -1068,7 +1153,8 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
         ];
         saveDB($db);
         sendMsg($token, $chatId, "✅ تم سحب " . fmtSettingVal($siteAmt) . " من الموقع وإضافة " . fmtSettingVal($netToBot) . " لرصيدك في البوت", getUserMainKeyboard($bot, $user));
-        sendGroupAlert($db, $bot, 'group_site_ops', "⬇️ سحب من حساب موقع (تلقائي)\n👤 {$fullName} — <code>{$tgId}</code>\n🆔 <code>{$user['site_username']}</code>\n💵 " . fmtSettingVal($siteAmt));
+        $afterCashier = siteReadAgentWallet($bot, $db);
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬇️ سحب من حساب موقع (تلقائي)\n👤 {$fullName} — <code>{$tgId}</code>\n🆔 <code>{$user['site_username']}</code>\n💵 " . fmtSettingVal($siteAmt) . formatCashLine($beforeCashier, $afterCashier));
         return;
     }
 
@@ -1362,6 +1448,7 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
     }
     if ($actionKey === 'site_out_all') {
         $moved = 0; $totalMoved = 0;
+        $beforeBal = siteReadAgentWallet($bot, $db);
         foreach ($db['users'] as &$u) {
             if (($u['bot_id'] ?? 0) != $botId || empty($u['site_username'])) continue;
             $pInfo = siteReadPlayerInfo($bot, $u, $db);
@@ -1377,8 +1464,9 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
                 }
             }
         }
+        $afterBal = siteReadAgentWallet($bot, $db);
         saveDB($db);
-        return "🌐 <b>سحب كل أرصدة الموقع (حسابات البوت)</b>\n\n✅ تم السحب من <b>{$moved}</b> حساب\n💵 المبلغ: <b>" . number_format($totalMoved) . "</b>";
+        return "🌐 <b>سحب كل أرصدة الموقع (حسابات البوت)</b>\n\n✅ تم السحب من <b>{$moved}</b> حساب\n💵 المبلغ: <b>" . number_format($totalMoved) . "</b>" . formatCashLine($beforeBal, $afterBal);
     }
     if ($actionKey === 'bot_bal_all') {
         $cnt = 0; $sum = 0;
@@ -1575,6 +1663,25 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             $dbDirty = true;
         }
         $user = &$db['users'][$uKey];
+
+        if ($data === 'abc_confirm_yes' && $isAdmin($tgId)) {
+            $st = getState($db, $botId, $tgId);
+            $bcDraft = ($st['step'] === 'await_tg_bc_confirm') ? ($st['temp']['draft'] ?? null) : null;
+            setState($db, $botId, $tgId, '', [], false);
+            if (is_array($bcDraft)) {
+                $sentCnt = executeBroadcastJob($db, $bot, $bcDraft);
+                saveDB($db);
+                editMsg($token, $chatId, $msgId, "✅ تم إرسال الإذاعة إلى <b>{$sentCnt}</b> مستخدم.", getAdminMainKeyboard($bot));
+            } else {
+                if ($dbDirty) saveDB($db);
+                editMsg($token, $chatId, $msgId, "⚠️ انتهت مسودة الإذاعة، أعد المحاولة.", getAdminMainKeyboard($bot));
+            }
+            exit('OK');
+        } elseif ($data === 'abc_confirm_no' && $isAdmin($tgId)) {
+            setState($db, $botId, $tgId, '', [], $dbDirty);
+            editMsg($token, $chatId, $msgId, "❌ تم إلغاء إرسال الإذاعة.", getAdminMainKeyboard($bot));
+            exit('OK');
+        }
 
         if (!empty($bot['force_channel_check']) && !empty($bot['force_channel']) && !$isAdmin($tgId)) {
             if (!isUserSubscribedToChannel($token, $bot['force_channel'], $tgId)) {
@@ -1960,7 +2067,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 editMsg($token, $chatId, $msgId, "🔌 <b>فحص حالة الكاشيرة</b>\n\n{$st}", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
             } elseif ($data === 'a_toggle_bot') { $bot['is_active'] = empty($bot['is_active']) ? 1 : 0; saveDB($db); editMsg($token, $chatId, $msgId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>", getAdminMainKeyboard($bot)); }
             elseif ($data === 'a_groups') editMsg($token, $chatId, $msgId, formatGroupStatusText($bot), ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
-            elseif ($data === 'a_broadcast') { setState($db, $botId, $tgId, 'await_admin_broadcast'); sendMsg($token, $chatId, "📢 أرسل الرسالة:"); }
+            elseif ($data === 'a_broadcast') {
+                setState($db, $botId, $tgId, 'await_tg_bc_input');
+                sendMsg($token, $chatId, "📢 <b>إذاعة لكل المستخدمين</b>\nأرسل النص أو أرسل صورة أو فيديو (مع كتابة النص بالوصف أو برسالة تالية):");
+            }
             else editMsg($token, $chatId, $msgId, "🛠️ إدارة القسم عبر اللوحة:\n" . BASE_URL . "?page=bot&id={$botId}", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
         } elseif (preg_match('/^(approve|reject)_tx_(\d+)$/', $data, $m)) {
             $act = $m[1]; $txId = (int)$m[2];
@@ -1977,7 +2087,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
     if (isset($update['message'])) {
         $msg = $update['message']; $chatId = $msg['chat']['id']; $tgId = $msg['from']['id'];
-        $text = trim($msg['text'] ?? '');
+        $text = trim($msg['text'] ?? ($msg['caption'] ?? ''));
         $fullName = trim(($msg['from']['first_name'] ?? '') . ' ' . ($msg['from']['last_name'] ?? ''));
 
         $cmdClean = strtolower(preg_replace('/@.+$/', '', $text));
@@ -2063,10 +2173,26 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $tu = $db['users'][$tKey];
                     sendMsg($token, $chatId, "👤 <b>فحص مستخدم</b>\n🆔 <code>{$tu['tg_id']}</code>\n💰 الرصيد: <b>" . number_format((float)$tu['balance']) . "</b>\n🎮 الحساب: <code>" . htmlspecialchars($tu['site_username'] ?: '-') . "</code>");
                 }
-            } elseif ($step === 'await_admin_broadcast' && $isAdmin($tgId)) {
-                setState($db, $botId, $tgId, '', [], true); $c = 0;
-                foreach ($db['users'] as $u) if ($u['bot_id'] == $botId) { sendMsg($token, $u['tg_id'], $text); $c++; }
-                sendMsg($token, $chatId, "✅ تم إرسال الإذاعة إلى <b>{$c}</b> مستخدم.");
+            } elseif ($step === 'await_tg_bc_input' && $isAdmin($tgId)) {
+                $mType = 'text'; $mVal = '';
+                if (!empty($msg['photo'])) {
+                    $mType = 'photo';
+                    $lastP = end($msg['photo']);
+                    $mVal = (string)($lastP['file_id'] ?? '');
+                } elseif (!empty($msg['video'])) {
+                    $mType = 'video';
+                    $mVal = (string)($msg['video']['file_id'] ?? '');
+                }
+                $uTotal = count(array_filter($db['users'], fn($u) => ($u['bot_id'] ?? 0) == $botId));
+                $draft = ['type' => $mType, 'media' => $mVal, 'text' => $text];
+                setState($db, $botId, $tgId, 'await_tg_bc_confirm', ['draft' => $draft], true);
+                $summary = "📢 <b>هل أنت متأكد من إرسال الإذاعة؟</b>\n"
+                    . "• النوع: <b>" . ($mType === 'photo' ? 'صورة' : ($mType === 'video' ? 'فيديو' : 'نص فقط')) . "</b>\n"
+                    . "• عدد المستلمين: <b>{$uTotal}</b>\n"
+                    . "• النص: " . ($text !== '' ? htmlspecialchars($text) : '<i>بدون نص</i>');
+                sendMsg($token, $chatId, $summary, ['inline_keyboard' => [
+                    [['text' => '✅ تأكيد وإرسال الآن', 'callback_data' => 'abc_confirm_yes'], ['text' => '❌ إلغاء', 'callback_data' => 'abc_confirm_no']]
+                ]]);
             } elseif ($step === 'await_reg_user') {
                 $cleanUser = preg_replace('/[^a-zA-Z0-9_]/', '', $text);
                 if (strlen($cleanUser) < 1 || strlen($cleanUser) > 20) sendMsg($token, $chatId, "❌ اسم المستخدم بالإنجليزية (1 إلى 20 حرفاً):");
@@ -2220,6 +2346,7 @@ if ($subBotId > 0 && $subTokenParam !== '') {
 $isLogged = $isMainLogged || $isSubBotLogged;
 
 $flash = ''; $cashierCheckResult = null; $showAccountsQrModal = false; $syriaAccountsData = [];
+$pendingBroadcastConfirm = null;
 
 if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($isMainLogged && isset($_POST['clear_error_logs'])) { $db['error_logs'] = []; saveDB($db); $flash = "🧹 تم مسح سجل مصحح الأخطاء"; }
@@ -2407,15 +2534,55 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $b['admins'][] = trim($_POST['admin_id']); $b['admins'] = array_values(array_unique($b['admins']));
                 saveDB($db); $flash = "✅ تم إضافة المشرف";
             }
+            if (isset($_POST['delete_admin']) && isset($_POST['admin_id'])) {
+                $delId = trim((string)$_POST['admin_id']);
+                $b['admins'] = array_values(array_filter($b['admins'] ?? [], fn($a) => (string)$a !== $delId));
+                saveDB($db); $flash = "🗑️ تم حذف المشرف <code>" . htmlspecialchars($delId) . "</code>";
+            }
             if (isset($_POST['update_user_bal']) && !empty($_POST['u_key'])) {
                 $uk = $_POST['u_key'];
                 if (isset($db['users'][$uk]) && (int)($db['users'][$uk]['bot_id'] ?? 0) == $b['id']) {
                     $db['users'][$uk]['balance'] = (float)$_POST['new_bal']; saveDB($db); $flash = "✅ تم تحديث الرصيد";
                 }
             }
-            if (isset($_POST['send_broadcast']) && !empty($_POST['bc_text'])) {
-                $c = 0; foreach ($db['users'] as $u) if ($u['bot_id'] == $b['id']) { sendMsg($b['token'], $u['tg_id'], $_POST['bc_text']); $c++; }
-                $flash = "📢 تم إرسال الإذاعة إلى {$c} مستخدم";
+            if (isset($_POST['prepare_broadcast'])) {
+                $bcType = in_array($_POST['bc_type'] ?? 'text', ['text', 'photo', 'video'], true) ? $_POST['bc_type'] : 'text';
+                $bcText = trim((string)($_POST['bc_text'] ?? ''));
+                $bcMedia = trim((string)($_POST['bc_media_url'] ?? ''));
+                $tempPath = '';
+
+                if (!empty($_FILES['bc_media_file']['tmp_name']) && is_uploaded_file($_FILES['bc_media_file']['tmp_name'])) {
+                    $origName = $_FILES['bc_media_file']['name'] ?? 'file';
+                    $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION)) ?: ($bcType === 'video' ? 'mp4' : 'jpg');
+                    $tempPath = sys_get_temp_dir() . "/bc_up_" . bin2hex(random_bytes(6)) . ".{$ext}";
+                    move_uploaded_file($_FILES['bc_media_file']['tmp_name'], $tempPath);
+                    $bcMedia = $tempPath;
+                }
+
+                $uTotal = count(array_filter($db['users'], fn($u) => ($u['bot_id'] ?? 0) == $b['id']));
+                $pendingBroadcastConfirm = [
+                    'bot_id'    => $b['id'],
+                    'type'      => $bcType,
+                    'text'      => $bcText,
+                    'media'     => $bcMedia,
+                    'temp_file' => $tempPath,
+                    'recipients'=> $uTotal
+                ];
+            }
+            if (isset($_POST['confirm_send_broadcast'])) {
+                $bcDraft = [
+                    'type'      => $_POST['bc_type'] ?? 'text',
+                    'text'      => $_POST['bc_text'] ?? '',
+                    'media'     => $_POST['bc_media'] ?? '',
+                    'temp_file' => $_POST['bc_temp_file'] ?? ''
+                ];
+                $c = executeBroadcastJob($db, $b, $bcDraft);
+                $flash = "📢 تم إرسال الإذاعة بنجاح إلى <b>{$c}</b> مستخدم";
+            }
+            if (isset($_POST['cancel_broadcast'])) {
+                $tFile = trim((string)($_POST['bc_temp_file'] ?? ''));
+                if ($tFile !== '' && file_exists($tFile)) @unlink($tFile);
+                $flash = "❌ تم إلغاء إرسال الإذاعة";
             }
             if ($isMainLogged && isset($_POST['toggle_bot'])) { $b['is_active'] = empty($b['is_active']) ? 1 : 0; saveDB($db); $flash = "✅ تم تحديث حالة البوت"; }
             if (isset($_POST['add_gift'])) {
@@ -2911,11 +3078,61 @@ $subQuerySuffix = ($isSubBotLogged && $subTokenParam !== '') ? "&sub_key=" . url
             <?php elseif ($botTab === 'admins'): ?>
                 <div class="card">
                     <h3>المشرفين</h3>
-                    <form method="POST" style="display:flex; gap:8px;"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><input name="admin_id" placeholder="Telegram ID" style="margin:0;"><button name="add_admin" class="btn">+ إضافة</button></form>
-                    <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;"><?php foreach ($b['admins'] as $aid) echo "<span class='badge badge-on'>🆔 {$aid}</span>"; ?></div>
+                    <form method="POST" style="display:flex; gap:8px;">
+                        <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                        <input name="admin_id" placeholder="Telegram ID" style="margin:0;">
+                        <button name="add_admin" class="btn">+ إضافة</button>
+                    </form>
+                    <div style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap;">
+                        <?php foreach ($b['admins'] as $aid): ?>
+                            <form method="POST" style="display:inline-flex; align-items:center; gap:6px; margin:0; background:#090d16; padding:6px 10px; border-radius:10px; border:1px solid var(--border);">
+                                <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                                <input type="hidden" name="admin_id" value="<?= htmlspecialchars((string)$aid) ?>">
+                                <span class="badge badge-on">🆔 <?= htmlspecialchars((string)$aid) ?></span>
+                                <button name="delete_admin" value="1" class="btn btn-red btn-sm">🗑️ حذف</button>
+                            </form>
+                        <?php endforeach; ?>
+                    </div>
                 </div>
             <?php elseif ($botTab === 'broadcast'): ?>
-                <div class="card"><h3>إذاعة</h3><form method="POST"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><textarea name="bc_text" rows="3"></textarea><button name="send_broadcast" class="btn">✈️ إرسال</button></form></div>
+                <div class="card">
+                    <h3>📢 إذاعة (نص / صورة / فيديو)</h3>
+                    <?php if (is_array($pendingBroadcastConfirm) && (int)($pendingBroadcastConfirm['bot_id'] ?? 0) === (int)$b['id']): ?>
+                        <div class="sub-box">
+                            <h4 style="margin-top:0; color:var(--green);">⚠️ هل أنت متأكد من إرسال الإذاعة؟</h4>
+                            <p style="font-size:13.5px; color:var(--muted); margin:6px 0 12px;">
+                                النوع: <b><?= htmlspecialchars($pendingBroadcastConfirm['type']) ?></b> • عدد المستلمين: <b><?= (int)$pendingBroadcastConfirm['recipients'] ?></b><br>
+                                النص: <?= htmlspecialchars($pendingBroadcastConfirm['text'] ?: 'بدون نص') ?>
+                            </p>
+                            <form method="POST" style="display:flex; gap:8px; flex-wrap:wrap; margin:0;">
+                                <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                                <input type="hidden" name="bc_type" value="<?= htmlspecialchars($pendingBroadcastConfirm['type']) ?>">
+                                <input type="hidden" name="bc_text" value="<?= htmlspecialchars($pendingBroadcastConfirm['text']) ?>">
+                                <input type="hidden" name="bc_media" value="<?= htmlspecialchars($pendingBroadcastConfirm['media']) ?>">
+                                <input type="hidden" name="bc_temp_file" value="<?= htmlspecialchars($pendingBroadcastConfirm['temp_file']) ?>">
+                                <button name="confirm_send_broadcast" value="1" class="btn">✅ تأكيد وإرسال الإذاعة الآن</button>
+                                <button name="cancel_broadcast" value="1" class="btn btn-red">❌ إلغاء</button>
+                            </form>
+                        </div>
+                    <?php else: ?>
+                        <form method="POST" enctype="multipart/form-data">
+                            <input type="hidden" name="bot_id" value="<?= $b['id'] ?>">
+                            <label>نوع الإذاعة</label>
+                            <select name="bc_type">
+                                <option value="text">كتابة (نص فقط)</option>
+                                <option value="photo">صورة مع كتابة</option>
+                                <option value="video">فيديو مع كتابة</option>
+                            </select>
+                            <label>النص / الشرح</label>
+                            <textarea name="bc_text" rows="3" placeholder="اكتب نص الإذاعة..."></textarea>
+                            <label>رفع صورة أو فيديو من الجهاز (اختياري)</label>
+                            <input type="file" name="bc_media_file" accept="image/*,video/*" style="padding:6px;">
+                            <label>أو رابط مباشر للصورة أو الفيديو (اختياري)</label>
+                            <input name="bc_media_url" placeholder="https://...">
+                            <button name="prepare_broadcast" value="1" class="btn">🔍 معاينة وتأكيد قبل الإرسال</button>
+                        </form>
+                    <?php endif; ?>
+                </div>
             <?php elseif ($botTab === 'gifts'): ?>
                 <div class="card"><h3>أكواد الهدايا</h3><form method="POST" class="grid2"><input type="hidden" name="bot_id" value="<?= $b['id'] ?>"><div><label>الكود</label><input name="code" required></div><div><label>المبلغ</label><input name="amount" type="number" required></div><div><label>الاستخدامات</label><input name="max_uses" type="number" value="1"></div><div style="align-self:end;"><button name="add_gift" class="btn">إنشاء</button></div></form></div>
             <?php elseif ($botTab === 'users'): ?>
