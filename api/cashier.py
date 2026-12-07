@@ -155,7 +155,6 @@ class handler(BaseHTTPRequestHandler):
         if sess is None:
             sess, tok, login_err = open_fresh_session()
             if sess is None:
-                # محاولة احتياطية عبر cloudscraper
                 try:
                     scraper = cloudscraper.create_scraper(
                         browser={"browser": "chrome", "platform": "windows", "desktop": True}
@@ -213,7 +212,6 @@ class handler(BaseHTTPRequestHandler):
                 SESSION_CACHE[cache_key]["down_notified"] = True
                 notify_cashier_state("⚠️ <b>انقطاع الاتصال بالكاشيرة أثناء تنفيذ طلب</b>")
 
-            # عدم إعادة إرسال العملية أبداً؛ قراءة رصيد اللاعب 3 مرات (1.5ث، 3ث، 5ث)
             if endpoint in ("Player/depositToPlayer", "Player/withdrawFromPlayer"):
                 player_id = payload.get("playerId")
                 poll_balances = []
@@ -242,6 +240,6 @@ class handler(BaseHTTPRequestHandler):
 
     def _send_json(self, obj):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", "application/json; charset=utf8")
         self.end_headers()
         self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
