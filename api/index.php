@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * متصل بـ TiDB Cloud عبر PDO + SSL وربط الكاشيرة عبر جسر Python (curl_cffi + move_verified)
+ * النسخة الكاملة السريعة: استجابة فورية لنقرات الأزرار + TiDB Cloud + جسر Python (curl_cffi + move_verified)
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -358,11 +358,18 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT => 10
+        CURLOPT_TIMEOUT => 5
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
     return json_decode($res, true);
+}
+
+function ackCb($token, $cbId, $text = '') {
+    if (!$cbId) return;
+    $payload = ['callback_query_id' => $cbId];
+    if ($text !== '') $payload['text'] = $text;
+    tgReq($token, 'answerCallbackQuery', $payload);
 }
 
 function sendMsg($token, $chat_id, $text, $kb = null) {
@@ -398,7 +405,7 @@ function sendMethodCardToUser($token, $chatId, $pm, $caption) {
                     'caption' => $caption,
                     'parse_mode' => 'HTML'
                 ],
-                CURLOPT_TIMEOUT => 12
+                CURLOPT_TIMEOUT => 8
             ]);
             curl_exec($chP);
             curl_close($chP);
@@ -489,7 +496,7 @@ function apiSyriaRequest($bot, $method, $queryParams = [], $postFields = [], $is
     $ch = curl_init($url);
     $opts = [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 14,
+        CURLOPT_TIMEOUT => 12,
         CURLOPT_SSL_VERIFYPEER => false
     ];
 
@@ -788,9 +795,9 @@ function sendGroupAlert(&$db, $bot, $slotKey, $text, $kb = null) {
     return null;
 }
 
-function setState(&$db, $botId, $tgId, $step, $temp = []) {
+function setState(&$db, $botId, $tgId, $step, $temp = [], $persist = true) {
     $db['states']["{$botId}_{$tgId}"] = ['step' => $step, 'temp' => $temp];
-    saveDB($db);
+    if ($persist) saveDB($db);
 }
 
 function getState($db, $botId, $tgId) {
@@ -852,7 +859,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($reqBody),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_TIMEOUT => 40,
+        CURLOPT_TIMEOUT => 35,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
     $raw = curl_exec($ch);
@@ -944,21 +951,17 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         return;
     }
 
-    // 1) خصم من رصيد البوت أول شي بخطوة وحدة
     $user['balance'] = round($curBal - $botAmt, 2);
     saveDB($db);
 
-    // 2) رسالة جاري + قراءة رصيد الكاشيرة قبل العملية
     sendMsg($token, $chatId, "⏳ جاري شحن حسابك...");
     $beforeCashier = siteReadAgentWallet($bot, $db);
 
-    // 3) حساب المبلغ على الموقع
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($rate <= 0) $rate = 1;
     $siteAmt = round($botAmt * $rate, 2);
     $pid = (string)($user['site_player_id'] ?: $user['site_username']);
 
-    // 4) الشحن مع التحقق
     $moveRes = siteBridgeAction($bot, 'move_verified', ['player_id' => $pid, 'amount' => $siteAmt], $db, 'شحن موقع');
     if (!empty($moveRes['ok'])) {
         $db['transactions'][] = [
@@ -1457,11 +1460,17 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
+        $cbId = $cb['id'] ?? '';
+        // رد فوري لتلغرام لإزالة مؤشر الانتظار على الزر بلحظة
+        ackCb($token, $cbId);
+
         $data = $cb['data'] ?? '';
         $chatId = $cb['message']['chat']['id'];
         $msgId = $cb['message']['message_id'];
         $tgId = $cb['from']['id'];
         $uKey = "{$botId}_{$tgId}";
+        $dbDirty = false;
+
         if (!isset($db['users'][$uKey])) {
             $db['users'][$uKey] = [
                 'bot_id' => $botId, 'tg_id' => $tgId, 'username' => $cb['from']['username'] ?? '',
@@ -1469,6 +1478,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 'balance' => 0, 'debt' => 0, 'deposits_count' => 0, 'site_username' => '', 'site_password' => '',
                 'site_player_id' => '', 'referred_by' => 0, 'joined_at' => date('Y/n/j')
             ];
+            $dbDirty = true;
         }
         $user = &$db['users'][$uKey];
 
@@ -1479,8 +1489,8 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $chUrl = 'https://t.me/' . ltrim(trim($bot['force_channel']), '@');
                 }
                 $kbSub = $chUrl !== '' ? ['inline_keyboard' => [[['text' => '📢 اشترك في القناة', 'url' => $chUrl]]]] : null;
+                if ($dbDirty) saveDB($db);
                 sendMsg($token, $chatId, "⚠️ يرجى الاشتراك في القناة أولاً حتى تتمكن من استخدام البوت:\n<code>" . htmlspecialchars($bot['force_channel']) . "</code>", $kbSub);
-                tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
                 exit('OK');
             }
         }
@@ -1490,7 +1500,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             if ($stage === 'c1') editMsg($token, $chatId, $msgId, "⚠️ <b>تأكيد أول (1/2)</b>\nهل أنت متأكد من تنفيذ العملية الجماعية على كل زبائن البوت؟\nℹ️ لا يصل للزبائن أي إشعار.", getBulkMenuKeyboard('confirm1', $actKey));
             elseif ($stage === 'c2') editMsg($token, $chatId, $msgId, "🚨 <b>تأكيد نهائي (2/2)</b>\nاضغط على الزر أدناه لتنفيذ العملية الآن على كل زبائن البوت دفعة واحدة.", getBulkMenuKeyboard('confirm2', $actKey));
             else editMsg($token, $chatId, $msgId, executeBulkAction($db, $bot, $actKey), [['inline_keyboard' => [[['text' => '🔙 عمليات جماعية', 'callback_data' => 'a_bulk_menu']]]]['inline_keyboard']]);
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
+            if ($dbDirty) saveDB($db);
             exit('OK');
         }
 
@@ -1498,7 +1508,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             $pNum = (int)$m[1]; $liveFlag = ($m[2] === '1');
             $resP = buildAllPlayersText($db, $bot, $pNum, $liveFlag);
             editMsg($token, $chatId, $msgId, $resP['text'], getAllPlayersKeyboard($resP['page'], $resP['pages'], $liveFlag));
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
+            if ($liveFlag || $dbDirty) saveDB($db);
             exit('OK');
         }
 
@@ -1509,8 +1519,8 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 sendMsg($token, $chatId, "📅 أرسل عدد الأيام الماضية المطلوب عرض الإحصائيات لها (مثال: <code>14</code> أو <code>45</code>):");
             } else {
                 editMsg($token, $chatId, $msgId, buildMoneyReportText($db, $bot, $pMode), getMoneyStatsKeyboard($pMode));
+                if ($dbDirty) saveDB($db);
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
@@ -1540,38 +1550,36 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 setState($db, $botId, $tgId, ''); saveDB($db);
                 editMsg($token, $chatId, $msgId, "♻️ تم استعادة الترتيب الافتراضي للأزرار.", getButtonOrderSwapKeyboard($bot, -1));
             } elseif ($act === 'preview') {
+                if ($dbDirty) saveDB($db);
                 sendMsg($token, $chatId, "👀 <b>معاينة قائمة المستخدم الحالية:</b>", getUserMainKeyboard($bot, $user));
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
         if (preg_match('/^ucust_(\d+)$/', $data, $m)) {
             $cIdx = (int)$m[1]; $cBtn = $bot['custom_buttons'][$cIdx] ?? null;
+            if ($dbDirty) saveDB($db);
             if ($cBtn) sendMsg($token, $chatId, trim((string)($cBtn['reply'] ?? '')) ?: ("تم اختيار: <b>" . htmlspecialchars($cBtn['label'] ?? '') . "</b>"));
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
         if (preg_match('/^lnk_(group_[a-z_]+)_(-?\d+)$/', $data, $m)) {
-            if (!$isAdmin($tgId)) { tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => 'هذا الأمر للمشرفين فقط.', 'show_alert' => true]); exit('OK'); }
+            if (!$isAdmin($tgId)) { exit('OK'); }
             $slotKey = $m[1]; $targetCid = $m[2]; $slots = getGroupSlots();
             if (isset($slots[$slotKey])) {
                 $bot[$slots[$slotKey]['field']] = $targetCid;
                 if ($slotKey === 'group_shamcash') $bot['group_deposits'] = $targetCid;
                 saveDB($db);
                 editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
-                tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => '✅ تم ربط الكروب بـ: ' . $slots[$slotKey]['label']]);
             }
             exit('OK');
         } elseif (preg_match('/^lnk_unlink_(-?\d+)$/', $data, $m)) {
-            if (!$isAdmin($tgId)) { tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => 'هذا الأمر للمشرفين فقط.', 'show_alert' => true]); exit('OK'); }
+            if (!$isAdmin($tgId)) { exit('OK'); }
             $targetCid = $m[1];
             foreach (getGroupSlots() as $info) if ((string)($bot[$info['field']] ?? '') === (string)$targetCid) $bot[$info['field']] = '';
             if ((string)($bot['group_deposits'] ?? '') === (string)$targetCid) $bot['group_deposits'] = '';
             saveDB($db);
             editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id'], 'text' => '🗑️ تم إلغاء ربط هذا الكروب']);
             exit('OK');
         }
 
@@ -1584,7 +1592,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 editMsg($token, $chatId, $msgId, "✅ تم حذف حساب الموقع (<code>" . htmlspecialchars($oldAcc) . "</code>) للمستخدم <code>{$targetUid}</code>.", ['inline_keyboard' => [[['text' => '🔙 لوحة الإدارة', 'callback_data' => 'a_home']]]]);
                 sendMsg($token, $targetUid, "ℹ️ قام الأدمن بحذف حساب إيشانسي المرتبط بحسابك، يمكنك الآن إنشاء حساب جديد من البوت.");
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
@@ -1606,7 +1613,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $cap .= "\n📌 " . htmlspecialchars(trim((string)($pm['instructions'] ?? '')) ?: 'أرسل الآن رقم العملية:');
                 sendMethodCardToUser($token, $chatId, $pm, $cap);
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         } elseif (preg_match('/^uwit_pm_(\d+)$/', $data, $m)) {
             $pmIdx = (int)$m[1]; $pm = $bot['payment_methods'][$pmIdx] ?? null;
@@ -1620,35 +1626,32 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 ]);
                 sendMsg($token, $chatId, "📤 <b>سحب عبر {$pm['name']}</b>\n💸 العمولة: <b>{$pmFee}%</b>\n\nأرسل الآن رقم المحفظة / الحساب لاستلام السحب:");
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
         if ($data === 'u_site_in_all') {
-            if (empty($user['site_username'])) sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
-            elseif (($user['balance'] ?? 0) <= 0) sendMsg($token, $chatId, "⚠️ رصيدك في البوت غير كافٍ.");
+            if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً."); }
+            elseif (($user['balance'] ?? 0) <= 0) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ رصيدك في البوت غير كافٍ."); }
             else {
                 $amt = (float)$user['balance'];
                 $minSiteIn = (float)($bot['min_site_deposit'] ?? 0);
-                if ($amt < $minSiteIn) sendMsg($token, $chatId, "⚠️ الحد الأدنى لشحن الموقع " . fmtSettingVal($minSiteIn));
+                if ($amt < $minSiteIn) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ الحد الأدنى لشحن الموقع " . fmtSettingVal($minSiteIn)); }
                 else siteDepositFromBot($db, $bot, $user, $botId, $chatId, $tgId, $user['full_name'] ?: '', $amt);
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         } elseif ($data === 'u_site_out_all') {
-            if (empty($user['site_username'])) sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
+            if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً."); }
             else {
                 $pInfo = siteReadPlayerInfo($bot, $user, $db);
                 $siteBal = (float)($pInfo['balance'] ?? 0);
-                if (empty($pInfo['ok']) || $siteBal <= 0) sendMsg($token, $chatId, "⚠️ لا يوجد رصيد متاح للسحب في حسابك بالموقع.");
+                if (empty($pInfo['ok']) || $siteBal <= 0) { saveDB($db); sendMsg($token, $chatId, "⚠️ لا يوجد رصيد متاح للسحب في حسابك بالموقع."); }
                 else siteWithdrawToBot($db, $bot, $user, $botId, $chatId, $tgId, $user['full_name'] ?: '', $siteBal);
             }
-            tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
             exit('OK');
         }
 
         if ($data === 'u_home') {
-            setState($db, $botId, $tgId, '');
+            setState($db, $botId, $tgId, '', [], $dbDirty);
             $bal = number_format($user['balance'] ?? 0);
             $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك"));
             editMsg($token, $chatId, $msgId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>\n🆔 ID: <code>{$tgId}</code>", getUserMainKeyboard($bot, $user));
@@ -1657,15 +1660,16 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             saveDB($db);
             editMsg($token, $chatId, $msgId, $mPayload['text'], $mPayload['kb']);
         } elseif ($data === 'u_reg_site') {
-            if (!empty($user['site_username'])) sendMsg($token, $chatId, "❌ لديك حساب إيشانسي مسجل مسبقاً (<code>{$user['site_username']}</code>).");
+            if (!empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "❌ لديك حساب إيشانسي مسجل مسبقاً (<code>{$user['site_username']}</code>)."); }
             else { setState($db, $botId, $tgId, 'await_reg_user'); sendMsg($token, $chatId, "📝 أرسل اسم المستخدم المطلوب (بالإنجليزية من 1 إلى 20 حرفاً):"); }
         } elseif ($data === 'u_site_in') {
-            if (empty($user['site_username'])) sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
+            if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً."); }
             else { setState($db, $botId, $tgId, 'await_site_in_amt'); sendMsg($token, $chatId, "رصيد البوت: <b>" . number_format($user['balance'] ?? 0) . "</b>\n✍️ أرسل المبلغ:"); }
         } elseif ($data === 'u_site_out') {
-            if (empty($user['site_username'])) sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً.");
+            if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ يجب إنشاء حساب على الموقع أولاً."); }
             else { setState($db, $botId, $tgId, 'await_site_out_amt'); sendMsg($token, $chatId, "✍️ أرسل المبلغ المراد سحبه من الموقع:"); }
         } elseif ($data === 'u_deposit') {
+            if ($dbDirty) saveDB($db);
             $depMethods = [];
             foreach ($bot['payment_methods'] ?? [] as $idx => $pm) {
                 if (!empty($pm['active']) && ($pm['type'] ?? 'both') !== 'withdraw') {
@@ -1693,34 +1697,42 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     $t['status'] = 'cancelled'; $user['balance'] += $t['amount']; saveDB($db); $refunded = $t['amount']; break;
                 }
             }
+            if (!$refunded && $dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, $refunded ? "✅ تم إلغاء آخر طلب سحب معلق وإرجاع <b>" . number_format($refunded) . "</b> إلى رصيدك." : "ℹ️ لا يوجد طلب سحب معلق.", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_debt') {
             $curDebt = $user['debt'] ?? 0; $maxDebt = $bot['max_debt'] ?? 10000;
-            if ($curDebt > 0) editMsg($token, $chatId, $msgId, "💳 عليك دين حالي بقيمة: <b>" . number_format($curDebt) . "</b>.", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
+            if ($curDebt > 0) { if ($dbDirty) saveDB($db); editMsg($token, $chatId, $msgId, "💳 عليك دين حالي بقيمة: <b>" . number_format($curDebt) . "</b>.", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]); }
             else { $user['debt'] = $maxDebt; $user['balance'] += $maxDebt; saveDB($db); editMsg($token, $chatId, $msgId, "✅ تم منحك دين بقيمة <b>" . number_format($maxDebt) . "</b>!", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]); }
         } elseif ($data === 'u_history') {
+            if ($dbDirty) saveDB($db);
             $myTxs = array_slice(array_reverse(array_filter($db['transactions'], fn($t) => $t['bot_id']==$botId && $t['tg_id']==$tgId)), 0, 10);
             $txt = "📜 <b>آخر 10 عمليات لك:</b>\n\n";
             if (empty($myTxs)) $txt .= "لا توجد عمليات مسجلة بعد.";
             foreach ($myTxs as $t) $txt .= "• #{$t['id']} {$t['type']}: <b>" . number_format($t['amount']) . "</b> ({$t['status']})\n";
             editMsg($token, $chatId, $msgId, $txt, ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_offers') {
+            if ($dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, "🔥 <b>العروض الحالية</b>\n\n" . ($bot['offers_text'] ?: "🎁 بونص أول شحنة: {$bot['first_deposit_bonus_pct']}%!\n🎁 بونص دائم: {$bot['deposit_bonus_pct']}%!"), ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_gift') {
             setState($db, $botId, $tgId, 'await_gift_code'); sendMsg($token, $chatId, "🎟️ أرسل كود الهدية الآن:");
         } elseif ($data === 'u_referrals') {
+            if ($dbDirty) saveDB($db);
             $refCount = count(array_filter($db['users'], fn($u) => $u['bot_id'] == $botId && $u['referred_by'] == $tgId));
             $bUser = $bot['username'] ?: 'bot';
             editMsg($token, $chatId, $msgId, "👥 عدد إحالاتك: <b>{$refCount}</b>\n<code>https://t.me/{$bUser}?start={$tgId}</code>", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_terms') {
+            if ($dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, "📋 <b>الشروط والأحكام</b>\n\n" . ($bot['terms_text'] ?: "يرجى الالتزام بقواعد الاستخدام."), ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_cashback') {
+            if ($dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, "💸 نسبة الكاش باك: <b>{$bot['cashback_pct']}%</b>.", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_wheel') {
+            if ($dbDirty) saveDB($db);
             editMsg($token, $chatId, $msgId, "🎡 عجلة الحظ مفعّلة مع الشحنات المؤهلة.", ['inline_keyboard' => [[['text' => '🔙 رجوع', 'callback_data' => 'u_home']]]]);
         } elseif ($data === 'u_support') {
             setState($db, $botId, $tgId, 'await_support'); sendMsg($token, $chatId, "💬 اكتب رسالتك للدعم الفني:");
         } elseif (strpos($data, 'a_') === 0 && $isAdmin($tgId)) {
+            if ($dbDirty) saveDB($db);
             if ($data === 'a_home') editMsg($token, $chatId, $msgId, "🛠️ <b>لوحة إدارة بوت - {$bot['name']}</b>", getAdminMainKeyboard($bot));
             elseif ($data === 'a_all_players') { $resP = buildAllPlayersText($db, $bot, 0, false); editMsg($token, $chatId, $msgId, $resP['text'], getAllPlayersKeyboard($resP['page'], $resP['pages'], false)); }
             elseif ($data === 'a_bulk_menu') editMsg($token, $chatId, $msgId, "🧨 <b>عمليات جماعية على كل الزباين</b>", getBulkMenuKeyboard('menu'));
@@ -1744,7 +1756,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 }
             }
         }
-        tgReq($token, 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
         exit('OK');
     }
 
