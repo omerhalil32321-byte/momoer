@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة: TiDB Cloud + جسر Python (curl_cffi + moneyStatus: 5) + بحث تكراري ذكي لاستخراج رصيد اللاعب + مصحح أخطاء + مراقبة السرعة
+ * النسخة الكاملة: TiDB Cloud + جسر Python (curl_cffi + moneyStatus: 5) + ربط حقيقي للشحن والسحب من الموقع + مراقبة السرعة
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -829,35 +829,34 @@ function recordErrorLog(&$db, $botId, $endpoint, $playerId, $errMsg) {
     }
 }
 
-function searchBalanceRecursive($node, &$foundCurr) {
-    if (!is_array($node)) return null;
-    if ($foundCurr === '' && isset($node['currencyCode']) && is_string($node['currencyCode']) && $node['currencyCode'] !== '') {
-        $foundCurr = $node['currencyCode'];
-    } elseif ($foundCurr === '' && isset($node['currency']) && is_string($node['currency']) && $node['currency'] !== '') {
-        $foundCurr = $node['currency'];
-    }
-
-    $balKeys = ['balance', 'availablebalance', 'currentbalance', 'playerbalance', 'amount', 'money', 'funds'];
-    foreach ($node as $k => $v) {
-        if (is_string($k) && in_array(strtolower($k), $balKeys, true) && (is_int($v) || is_float($v) || (is_string($v) && is_numeric($v)))) {
-            return (float)$v;
+function extractMainWalletFromResult($data) {
+    if (!is_array($data)) return [null, 'NPS'];
+    $res = $data['result'] ?? null;
+    if (is_array($res)) {
+        $isList = array_keys($res) === range(0, count($res) - 1);
+        if ($isList) {
+            $main = null;
+            foreach ($res as $row) {
+                if (is_array($row) && !empty($row['main'])) {
+                    $main = $row;
+                    break;
+                }
+            }
+            if ($main === null && !empty($res[0]) && is_array($res[0])) {
+                $main = $res[0];
+            }
+        } else {
+            $main = $res;
         }
+    } else {
+        $main = $data;
     }
 
-    foreach ($node as $v) {
-        if (is_array($v)) {
-            $sub = searchBalanceRecursive($v, $foundCurr);
-            if ($sub !== null) return $sub;
-        }
-    }
-    return null;
-}
-
-function extractBalanceFromPayload($data) {
-    if (!is_array($data)) return [null, ''];
-    $curr = '';
-    $bal = searchBalanceRecursive($data, $curr);
-    return [$bal, $curr];
+    if (!is_array($main)) return [null, 'NPS'];
+    $bal = $main['balance'] ?? ($main['availableBalance'] ?? null);
+    $cur = (string)($main['currencyCode'] ?? ($main['currency'] ?? 'NPS'));
+    if ($cur === '') $cur = 'NPS';
+    return [is_numeric($bal) ? (float)$bal : null, $cur];
 }
 
 function resolveAlertTargetChat($bot) {
@@ -925,7 +924,7 @@ function siteBridgeCall(&$bot, $endpoint, $payload = [], &$dbRef = null, $opLabe
 function siteReadAgentWallet(&$bot, &$dbRef = null) {
     $r = siteBridgeCall($bot, 'Agent/getAgentWallet', [], $dbRef, 'رصيد الكاشيرة');
     if (!empty($r['ok']) && is_array($r['data'] ?? null)) {
-        [$bal] = extractBalanceFromPayload($r['data']);
+        [$bal] = extractMainWalletFromResult($r['data']);
         if ($bal !== null) {
             return $bal;
         }
@@ -934,34 +933,28 @@ function siteReadAgentWallet(&$bot, &$dbRef = null) {
 }
 
 function siteReadPlayerInfo(&$bot, $u, &$dbRef = null) {
-    $idsToTry = [];
-    if (!empty($u['site_player_id'])) $idsToTry[] = (string)$u['site_player_id'];
-    if (!empty($u['site_username']) && !in_array((string)$u['site_username'], $idsToTry, true)) {
-        $idsToTry[] = (string)$u['site_username'];
+    $pid = (string)($u['site_player_id'] ?: ($u['site_username'] ?? ''));
+    if ($pid === '') {
+        return ['ok' => false, 'balance' => null, 'currency' => ($bot['currency'] ?: 'NPS'), 'error' => 'معرف اللاعب غير متوفر'];
     }
-
-    $lastErr = 'معرف اللاعب غير متوفر';
-    foreach ($idsToTry as $pid) {
-        $r = siteBridgeCall($bot, 'Player/getPlayerBalanceById', ['playerId' => $pid], $dbRef, 'رصيد اللاعب');
-        if (!empty($r['ok']) && is_array($r['data'] ?? null)) {
-            [$bal, $curr] = extractBalanceFromPayload($r['data']);
-            if ($bal !== null) {
-                return [
-                    'ok'       => true,
-                    'balance'  => $bal,
-                    'currency' => $curr !== '' ? $curr : ($bot['currency'] ?: 'NPS'),
-                    'error'    => ''
-                ];
-            }
-            $lastErr = 'لم يُعثر على حقل الرصيد في رد الكاشيرة';
-        } else {
-            $lastErr = (string)($r['error'] ?? 'تعذر قراءة رصيد اللاعب');
+    $r = siteBridgeCall($bot, 'Player/getPlayerBalanceById', ['playerId' => $pid], $dbRef, 'رصيد اللاعب');
+    if (!empty($r['ok']) && is_array($r['data'] ?? null)) {
+        [$bal, $curr] = extractMainWalletFromResult($r['data']);
+        if ($bal !== null) {
+            return [
+                'ok'       => true,
+                'balance'  => $bal,
+                'currency' => $curr !== '' ? $curr : ($bot['currency'] ?: 'NPS'),
+                'error'    => ''
+            ];
         }
-        if ($dbRef !== null) {
-            recordErrorLog($dbRef, $bot['id'], 'Player/getPlayerBalanceById', $pid, $lastErr);
-        }
+        $lastErr = 'لم يُعثر على حقل الرصيد في رد الكاشيرة';
+    } else {
+        $lastErr = (string)($r['error'] ?? 'تعذر قراءة رصيد اللاعب');
     }
-
+    if ($dbRef !== null) {
+        recordErrorLog($dbRef, $bot['id'], 'Player/getPlayerBalanceById', $pid, $lastErr);
+    }
     return [
         'ok'       => false,
         'balance'  => null,
@@ -991,7 +984,7 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     }
     $r = siteBridgeCall($bot, 'Agent/getAgentWallet', [], $dbRef, 'فحص الكاشيرة');
     if (!empty($r['ok'])) {
-        [$bal] = extractBalanceFromPayload($r['data'] ?? []);
+        [$bal] = extractMainWalletFromResult($r['data'] ?? []);
         return [
             'ok' => true,
             'status_label' => 'ناجح ✅',
@@ -1029,10 +1022,11 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
     $pInfo = siteReadPlayerInfo($bot, $user, $db);
     $beforePlayerBal = $pInfo['balance'];
     $currency = !empty($pInfo['currency']) ? $pInfo['currency'] : ($bot['currency'] ?: 'NPS');
-    $playerId = $user['site_player_id'] ?: $user['site_username'];
+    $playerId = (string)($user['site_player_id'] ?: $user['site_username']);
 
     $depRes = siteBridgeCall($bot, 'Player/depositToPlayer', [
         'amount'       => $siteAmt,
+        'comment'      => null,
         'playerId'     => $playerId,
         'currencyCode' => $currency,
         'currency'     => $currency,
@@ -1049,9 +1043,9 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         sendMsg($token, $chatId, "✅ تم الشحن", getUserMainKeyboard($bot, $user));
 
         $afterCashier = siteReadAgentWallet($bot, $db);
-        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '—';
-        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '—';
-        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>شحن حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
+        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '؟';
+        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '؟';
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬆️ <b>تعبئة حساب موقع (تلقائي)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
         return;
     }
 
@@ -1065,7 +1059,7 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
     $isConfirmed = false;
     if ($beforePlayerBal !== null && !empty($depRes['poll_balances']) && is_array($depRes['poll_balances'])) {
         foreach ($depRes['poll_balances'] as $pBal) {
-            if (abs(((float)$pBal - $beforePlayerBal) - $siteAmt) <= 0.05) {
+            if (abs(((float)$pBal - $beforePlayerBal) - $siteAmt) < 0.01) {
                 $isConfirmed = true;
                 break;
             }
@@ -1080,16 +1074,16 @@ function siteDepositFromBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNa
         saveDB($db);
         sendMsg($token, $chatId, "✅ تم الشحن", getUserMainKeyboard($bot, $user));
         $afterCashier = siteReadAgentWallet($bot, $db);
-        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '—';
-        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '—';
-        sendGroupAlert($db, $bot, 'group_site_ops', "⚡ <b>شحن حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
+        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '؟';
+        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '؟';
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬆️ <b>تعبئة حساب موقع (تلقائي)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
         return;
     }
 
     $user['balance'] = (float)($user['balance'] ?? 0) + $botAmt;
     saveDB($db);
-    sendMsg($token, $chatId, "❌ تعذر تأكيد عملية الشحن بسبب انقطاع الاتصال وتم إرجاع المبلغ إلى رصيدك.", getUserMainKeyboard($bot, $user));
-    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ <b>إخفاق تأكيد شحن موقع</b>\nتم إرجاع المبلغ للزبون، يرجى فحص حساب اللاعب على الموقع.\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>");
+    sendMsg($token, $chatId, "⚠️ انقطع الاتصال، ورجعنالك المبلغ لرصيدك بالبوت.", getUserMainKeyboard($bot, $user));
+    sendGroupAlert($db, $bot, 'group_alerts', "⚠️ انقطع الاتصال، افحص حساب الزبون على الموقع\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>");
 }
 
 function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullName, $siteAmt) {
@@ -1110,9 +1104,10 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
 
     $rate = (float)($bot['site_transfer_rate'] ?? 1);
     if ($rate <= 0) $rate = 1;
-    $converted = $siteAmt / $rate;
+    $gross = round($siteAmt / $rate, 2);
     $feePct = (float)($bot['site_withdraw_fee_pct'] ?? 0);
-    $netToBot = round($converted - ($converted * ($feePct / 100)), 2);
+    $siteFee = round($gross * ($feePct / 100), 2);
+    $netToBot = round($gross - $siteFee, 2);
 
     sendMsg($token, $chatId, "⏳ جاري…");
 
@@ -1122,13 +1117,15 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
     $currency = !empty($pInfo['currency']) ? $pInfo['currency'] : ($bot['currency'] ?: 'NPS');
 
     if ($beforePlayerBal !== null && $beforePlayerBal < $siteAmt) {
-        sendMsg($token, $chatId, "❌ رصيدك على الموقع (" . fmtSettingVal($beforePlayerBal) . ") أقل من المبلغ المطلوب سحبه (" . fmtSettingVal($siteAmt) . ").", getUserMainKeyboard($bot, $user));
+        sendMsg($token, $chatId, "⚠️ رصيدك على الموقع " . fmtSettingVal($beforePlayerBal) . " أقل من المطلوب.", getUserMainKeyboard($bot, $user));
         return;
     }
 
-    $playerId = $user['site_player_id'] ?: $user['site_username'];
+    $playerId = (string)($user['site_player_id'] ?: $user['site_username']);
+    $negAmount = -abs((float)$siteAmt);
     $witRes = siteBridgeCall($bot, 'Player/withdrawFromPlayer', [
-        'amount'       => -abs((float)$siteAmt),
+        'amount'       => $negAmount,
+        'comment'      => null,
         'playerId'     => $playerId,
         'currencyCode' => $currency,
         'currency'     => $currency,
@@ -1144,24 +1141,24 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
         ];
         saveDB($db);
 
-        sendMsg($token, $chatId, "✅ تم السحب وإضافة <b>" . fmtSettingVal($netToBot) . "</b> إلى رصيدك في البوت.", getUserMainKeyboard($bot, $user));
+        sendMsg($token, $chatId, "✅ تم سحب " . fmtSettingVal($siteAmt) . " من الموقع وإضافة " . fmtSettingVal($netToBot) . " لرصيدك في البوت", getUserMainKeyboard($bot, $user));
 
         $afterCashier = siteReadAgentWallet($bot, $db);
-        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '—';
-        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '—';
-        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
+        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '؟';
+        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '؟';
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬇️ <b>سحب من حساب موقع (تلقائي)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
         return;
     }
 
     if (empty($witRes['network_lost'])) {
-        sendMsg($token, $chatId, "❌ رفض الموقع طلب السحب ولم تتم إضافة أي رصيد للبوت: " . htmlspecialchars((string)($witRes['error'] ?? '')), getUserMainKeyboard($bot, $user));
+        sendMsg($token, $chatId, "⚠️ تعذر السحب: " . htmlspecialchars((string)($witRes['error'] ?? '')), getUserMainKeyboard($bot, $user));
         return;
     }
 
     $isConfirmed = false;
     if ($beforePlayerBal !== null && !empty($witRes['poll_balances']) && is_array($witRes['poll_balances'])) {
         foreach ($witRes['poll_balances'] as $pBal) {
-            if (abs(($beforePlayerBal - (float)$pBal) - $siteAmt) <= 0.05) {
+            if (abs(($beforePlayerBal - (float)$pBal) - $siteAmt) < 0.01) {
                 $isConfirmed = true;
                 break;
             }
@@ -1176,11 +1173,11 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
             'type' => 'site_out', 'amount' => $siteAmt, 'net_amount' => $netToBot, 'status' => 'approved', 'date' => date('Y-m-d H:i')
         ];
         saveDB($db);
-        sendMsg($token, $chatId, "✅ تم السحب وإضافة <b>" . fmtSettingVal($netToBot) . "</b> إلى رصيدك في البوت.", getUserMainKeyboard($bot, $user));
+        sendMsg($token, $chatId, "✅ تم سحب " . fmtSettingVal($siteAmt) . " من الموقع وإضافة " . fmtSettingVal($netToBot) . " لرصيدك في البوت", getUserMainKeyboard($bot, $user));
         $afterCashier = siteReadAgentWallet($bot, $db);
-        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '—';
-        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '—';
-        sendGroupAlert($db, $bot, 'group_site_ops', "💸 <b>سحب من حساب الموقع</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
+        $xStr = ($beforeCashier !== null) ? fmtSettingVal($beforeCashier) : '؟';
+        $yStr = ($afterCashier !== null) ? fmtSettingVal($afterCashier) : '؟';
+        sendGroupAlert($db, $bot, 'group_site_ops', "⬇️ <b>سحب من حساب موقع (تلقائي)</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>");
         return;
     }
 
@@ -1191,7 +1188,7 @@ function siteWithdrawToBot(&$db, &$bot, &$user, $botId, $chatId, $tgId, $fullNam
         'status' => 'pending', 'needs_site_check' => 1, 'date' => date('Y-m-d H:i')
     ];
     saveDB($db);
-    sendMsg($token, $chatId, "⏳ تم تحويل طلب السحب رقم <b>#{$txId}</b> إلى المراجعة المعلقة بسبب انقطاع الاتصال.", getUserMainKeyboard($bot, $user));
+    sendMsg($token, $chatId, "⏳ طلبك تحول للمراجعة.", getUserMainKeyboard($bot, $user));
     sendGroupAlert($db, $bot, 'group_alerts', "⚠️ تأكد من الموقع قبل القبول\nطلب سحب معلق <b>#{$txId}</b>\n👤 {$fullName} (<code>{$tgId}</code>)\n🎮 الحساب: <code>{$user['site_username']}</code>\n💵 المبلغ: <b>" . fmtSettingVal($siteAmt) . "</b>");
 }
 
@@ -1532,7 +1529,8 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
             if ($sBal > 0) {
                 $wRes = siteBridgeCall($bot, 'Player/withdrawFromPlayer', [
                     'amount'       => -abs($sBal),
-                    'playerId'     => $u['site_player_id'] ?: $u['site_username'],
+                    'comment'      => null,
+                    'playerId'     => (string)($u['site_player_id'] ?: $u['site_username']),
                     'currencyCode' => $pInfo['currency'] ?: ($bot['currency'] ?: 'NPS'),
                     'currency'     => $pInfo['currency'] ?: ($bot['currency'] ?: 'NPS'),
                     'moneyStatus'  => 5
@@ -1546,8 +1544,8 @@ function executeBulkAction(&$db, &$bot, $actionKey) {
         }
         $afterBal = siteReadAgentWallet($bot, $db);
         saveDB($db);
-        $xStr = ($beforeBal !== null) ? fmtSettingVal($beforeBal) : '—';
-        $yStr = ($afterBal !== null) ? fmtSettingVal($afterBal) : '—';
+        $xStr = ($beforeBal !== null) ? fmtSettingVal($beforeBal) : '؟';
+        $yStr = ($afterBal !== null) ? fmtSettingVal($afterBal) : '؟';
         return "🌐 <b>سحب كل أرصدة الموقع (حسابات البوت)</b>\n\n✅ تم السحب من <b>{$moved}</b> حساب\n💵 المبلغ: <b>" . number_format($totalMoved) . "</b>\n🏦 رصيد الكاشيرة: قبل <code>{$xStr}</code> ← بعد <code>{$yStr}</code>";
     }
 
@@ -1759,9 +1757,6 @@ function getAdminMainKeyboard($bot) {
     ]];
 }
 
-// =========================================================================
-// 4. مستقبل Webhook تلغرام
-// =========================================================================
 if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     $botId = (int)$_GET['bot_id'];
     $bot = &getBotById($db, $botId);
@@ -2836,9 +2831,6 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     exit('OK');
 }
 
-// =========================================================================
-// 5. مصادقة اللوحة الخارجية + النماذج (POST)
-// =========================================================================
 $expectedToken = hash_hmac('sha256', ADMIN_EMAIL . '|' . ADMIN_PASS, AUTH_SECRET);
 if (isset($_GET['logout'])) {
     setcookie('admin_auth', '', time() - 3600, '/', '', true, true);
