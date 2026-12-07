@@ -2,6 +2,8 @@ from http.server import BaseHTTPRequestHandler
 import asyncio
 import json
 import time
+import urllib.parse
+import urllib.request
 from curl_cffi.requests import AsyncSession
 
 FINGERPRINTS = ["chrome", "safari17_0", "firefox133", "chrome131", "chrome_android"]
@@ -277,6 +279,18 @@ def get_client(key: str, base_url: str, username: str, password: str, parent_id:
     return client
 
 
+def send_tg_alert(bot_token: str, chat_id: str, text: str):
+    if not bot_token or not chat_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text, "parse_mode": "HTML"}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        urllib.request.urlopen(req, timeout=6)
+    except Exception:
+        pass
+
+
 async def dispatch_action(body: dict) -> dict:
     base_url = str(body.get("cashier_url") or "https://agents.ichancy.com").strip()
     username = str(body.get("cashier_user") or "").strip()
@@ -286,6 +300,8 @@ async def dispatch_action(body: dict) -> dict:
     proxy = str(body.get("proxy_url") or "").strip()
     action = str(body.get("action") or "").strip()
     payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    bot_token = str(body.get("bot_token") or "").strip()
+    alert_chat_id = str(body.get("alert_chat_id") or "").strip()
 
     if not username or not password:
         return {"ok": False, "error_type": "error", "error": "بيانات الكاشيرة غير مكتملة"}
@@ -331,6 +347,7 @@ async def dispatch_action(body: dict) -> dict:
     except CashierLow as exc:
         return {"ok": False, "error_type": "low", "balance": exc.balance, "error": str(exc)}
     except CashierUncertain as exc:
+        send_tg_alert(bot_token, alert_chat_id, f"⚠️ <b>انقطاع أثناء عملية الكاشيرة</b>\n<code>{str(exc)}</code>")
         return {"ok": False, "error_type": "uncertain", "error": str(exc)}
     except CashierError as exc:
         return {"ok": False, "error_type": "error", "error": str(exc)}
