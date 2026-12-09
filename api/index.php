@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: ربط /linnk وجروب التعبئة والسحب مع رصيد الكاشيرة (آخر مرة وهلق) + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة: تقرير رصيد الكاشيرة (الرصيد الحالي وقبل شقد كان) مع أي رسالة يبعتها أي شخص في جروب التعبئة والسحب + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -383,7 +383,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + رصيد الكاشيرة في الجروب + الكاشيرة
+// 3. دوال تلغرام + تقرير رصيد الكاشيرة في جروب التعبئة والسحب + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -531,17 +531,6 @@ function sendMainMenuAndCmd($token, $chatId, $bot, $user, $cmdText, $cmdKb = nul
     $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋\nاضغط على الأزرار لتنفيذ طلبك"));
     sendMsg($token, $chatId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>\n🆔 ID: <code>{$user['tg_id']}</code>", getUserMainKeyboard($bot, $user));
     sendMsg($token, $chatId, $cmdText, $cmdKb);
-}
-
-function isUserSubscribedToChannel($token, $channelInput, $tgId) {
-    $chVal = trim((string)$channelInput);
-    if ($chVal === '') return true;
-    $chatTarget = $chVal;
-    if (preg_match('/t\.me\/([a-zA-Z0-9_]+)/', $chVal, $m)) $chatTarget = '@' . $m[1];
-    elseif (strpos($chatTarget, '@') !== 0 && !preg_match('/^-?\d+$/', $chatTarget)) $chatTarget = '@' . $chatTarget;
-    $res = tgReq($token, 'getChatMember', ['chat_id' => $chatTarget, 'user_id' => $tgId]);
-    $st = $res['result']['status'] ?? '';
-    return in_array($st, ['creator', 'administrator', 'member', 'restricted'], true);
 }
 
 function generateUuidV4() {
@@ -863,19 +852,19 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     return ['ok' => false, 'status_label' => 'فاشل ❌', 'ms' => $r['elapsed_ms'] ?? 0, 'reason' => (string)($r['error'] ?? 'فشل الاتصال')];
 }
 
-function sendCashierBalanceToSiteOpsGroup(&$db, &$bot, $chatId, &$dbRef = null) {
+function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null) {
     if ($chatId === '') return;
     $nowBal  = siteReadAgentWallet($bot, $dbRef);
     $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
-    $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : '؟';
     $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : '؟';
+    $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : '؟';
     $diffLine = '';
     if ($prevBal !== null && $nowBal !== null) {
         $diffVal = round($nowBal - $prevBal, 2);
         $sign = ($diffVal > 0) ? '+' : '';
-        $diffLine = "\n📉 التغير: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
+        $diffLine = "\n📉 الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
     }
-    sendMsg($bot['token'], $chatId, "🏦 <b>رصيد الكاشيرة</b>\n• آخر مرة: <code>{$prevTxt}</code>\n• هلق: <code>{$nowTxt}</code>{$diffLine}");
+    sendMsg($bot['token'], $chatId, "🏦 <b>تقرير رصيد الكاشيرة</b>\n• الرصيد الحالي: <code>{$nowTxt}</code>\n• قبل شقد كان: <code>{$prevTxt}</code>{$diffLine}");
     if ($nowBal !== null) {
         $bot['last_cashier_group_bal'] = $nowBal;
         saveDB($db);
@@ -891,7 +880,7 @@ function sendGroupAlert(&$db, &$bot, $slotKey, $text, $kb = null) {
     if ($target !== '') {
         $res = sendMsg($bot['token'], $target, $text, $kb);
         if ($slotKey === 'group_site_ops') {
-            sendCashierBalanceToSiteOpsGroup($db, $bot, $target, $db);
+            sendCashierBalanceReportToGroup($db, $bot, $target, $db);
         }
         return $res;
     }
@@ -1458,7 +1447,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 saveDB($db);
                 editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
                 if ($slotKey === 'group_site_ops') {
-                    sendCashierBalanceToSiteOpsGroup($db, $bot, $targetCid, $db);
+                    sendCashierBalanceReportToGroup($db, $bot, $targetCid, $db);
                 }
             }
             exit;
@@ -1613,7 +1602,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
         $siteOpsGroup = trim((string)($bot['group_site_ops'] ?? ''));
         if ($siteOpsGroup !== '' && (string)$chatId === $siteOpsGroup) {
-            sendCashierBalanceToSiteOpsGroup($db, $bot, $siteOpsGroup, $db);
+            sendCashierBalanceReportToGroup($db, $bot, $siteOpsGroup, $db);
             exit;
         }
 
