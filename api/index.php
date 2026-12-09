@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: تقرير رصيد الكاشيرة (الرصيد الحالي وقبل شقد كان) مع أي رسالة يبعتها أي شخص في جروب التعبئة والسحب + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة: إرسال تقرير رصيد الكاشيرة (الحالي وقبل شقد كان) عند أي رسالة في الكروب المربوط + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -383,7 +383,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + تقرير رصيد الكاشيرة في جروب التعبئة والسحب + الكاشيرة
+// 3. دوال تلغرام + تقرير رصيد الكاشيرة في الجروب + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -392,8 +392,8 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 0.6,
-        CURLOPT_TIMEOUT => 2.0
+        CURLOPT_CONNECTTIMEOUT => 1.5,
+        CURLOPT_TIMEOUT => 5.0
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -533,203 +533,10 @@ function sendMainMenuAndCmd($token, $chatId, $bot, $user, $cmdText, $cmdKb = nul
     sendMsg($token, $chatId, $cmdText, $cmdKb);
 }
 
-function generateUuidV4() {
-    $data = random_bytes(16);
-    $data[6] = chr(ord($data[6]) & 0x0f | 0x40);
-    $data[8] = chr(ord($data[8]) & 0x3f | 0x80);
-    return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
-}
-
-function isDuplicateTxRef(&$db, $botId, $refText) {
-    $normRef = strtolower(trim((string)$refText));
-    if ($normRef === '') return false;
-    if (in_array("{$botId}_{$normRef}", $db['deposit_refs'] ?? [], true)) return true;
-    foreach ($db['transactions'] as $tx) {
-        if (($tx['bot_id'] ?? 0) == $botId && strtolower(trim((string)($tx['ref_number'] ?? ''))) === $normRef) {
-            if (($tx['status'] ?? '') !== 'rejected' && ($tx['status'] ?? '') !== 'cancelled') return true;
-        }
-    }
-    return false;
-}
-
-function convertUsdToBotCurrency($bot, $amount, $currency = '') {
-    $rate = (float)($bot['usd_rate'] ?? 150);
-    if ($rate <= 0) $rate = 150;
-    $currUpper = strtoupper(trim((string)$currency));
-    if (in_array($currUpper, ['USD', 'USDT', 'USDC'], true)) return round((float)$amount * $rate, 2);
-    return (float)$amount;
-}
-
-function convertBotCurrencyToUsd($bot, $amount) {
-    $rate = (float)($bot['usd_rate'] ?? 150);
-    if ($rate <= 0) $rate = 150;
-    return round((float)$amount / $rate, 2);
-}
-
-function apiSyriaRequest($bot, $method, $queryParams = [], $postFields = [], $isJsonBody = false, $idempotencyKey = '') {
-    $apiKey = trim((string)($bot['api_syria_key'] ?? ''));
-    if ($apiKey === '') return ['ok' => false, 'http' => 0, 'error' => 'مفتاح API SYRIA غير مضبوط'];
-    $baseUrl = rtrim(trim((string)($bot['api_syria_url'] ?? '')) ?: APISYRIA_BASE_URL, '/');
-    $url = $baseUrl . (!empty($queryParams) ? ('?' . http_build_query($queryParams)) : '');
-    $headers = ['X-Api-Key: ' . $apiKey, 'Accept: application/json'];
-    if ($idempotencyKey !== '') $headers[] = 'Idempotency-Key: ' . $idempotencyKey;
-    $ch = curl_init($url);
-    $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 12, CURLOPT_SSL_VERIFYPEER => false];
-    if (strtoupper($method) === 'POST') {
-        $opts[CURLOPT_POST] = true;
-        if ($isJsonBody) {
-            $headers[] = 'Content-Type: application/json';
-            $opts[CURLOPT_POSTFIELDS] = is_string($postFields) ? $postFields : json_encode($postFields, JSON_UNESCAPED_UNICODE);
-        } else {
-            $opts[CURLOPT_POSTFIELDS] = http_build_query($postFields);
-        }
-    }
-    $opts[CURLOPT_HTTPHEADER] = $headers;
-    curl_setopt_array($ch, $opts);
-    $res = curl_exec($ch); $code = curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch);
-    curl_close($ch);
-    $json = json_decode($res, true);
-    if ($code >= 200 && $code < 300 && is_array($json) && !empty($json['success'])) return ['ok' => true, 'http' => $code, 'data' => $json['data'] ?? [], 'raw' => $json];
-    return ['ok' => false, 'http' => $code, 'error' => (is_array($json) && !empty($json['error']) ? $json['error'] : ($err ?: "HTTP {$code}")), 'raw' => $json];
-}
-
-function getApiSyriaAccounts($bot) {
-    $res = apiSyriaRequest($bot, 'GET', ['resource' => 'accounts', 'action' => 'list']);
-    return (!empty($res['ok']) && is_array($res['data'] ?? null)) ? $res['data'] : [];
-}
-
-function buildQrImageUrl($textPayload) {
-    $p = trim((string)$textPayload);
-    return ($p === '') ? '' : ("https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=" . urlencode($p));
-}
-
-function isTxWithinAgeLimit($bot, $dtStr) {
-    $maxAgeMin = (float)($bot['ref_check_age_min'] ?? 0);
-    if ($maxAgeMin <= 0 || empty($dtStr)) return true;
-    $ts = strtotime((string)$dtStr);
-    return ($ts === false) ? true : (((time() - $ts) / 60) <= $maxAgeMin);
-}
-
-function apiSyriaVerifyTransfer($bot, $refNumber, $verifyMode = 'shamcash', $apiWallet = '', $recipientAddr = '') {
-    $refClean = trim((string)$refNumber);
-    if ($refClean === '') return ['verified' => false, 'reason' => 'رقم العملية فارغ'];
-    $accList = getApiSyriaAccounts($bot);
-    $mode = strtolower(trim($verifyMode));
-    $walletTarget = trim($apiWallet !== '' ? $apiWallet : $recipientAddr);
-    if ($mode === 'usdt') {
-        $net = (strpos($walletTarget, '0x') === 0) ? 'bep20' : 'trc20';
-        $addr = $walletTarget ?: (($accList['usdt-' . $net][0]['address'] ?? '') ?: ($accList['usdt-bep20'][0]['address'] ?? ''));
-        if ($addr === '') return ['verified' => false, 'reason' => 'عنوان محفظة USDT غير محدد'];
-        $r = apiSyriaRequest($bot, 'GET', ['resource' => 'usdt', 'action' => 'find_tx', 'network' => $net, 'address' => $addr, 'tx' => $refClean]);
-        if (!empty($r['ok']) && !empty($r['data']['transactions'][0])) {
-            $txObj = $r['data']['transactions'][0];
-            if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) return ['verified' => false, 'reason' => 'العملية أقدم من المدة المسموحة'];
-            $rawAmt = (float)($txObj['amount'] ?? 0);
-            return ['verified' => true, 'provider' => 'usdt', 'raw_amount' => $rawAmt, 'raw_currency' => 'USDT', 'amount' => convertUsdToBotCurrency($bot, $rawAmt, 'USDT')];
-        }
-        return ['verified' => false, 'reason' => 'العملية غير واصلة إلى عنوان المحفظة'];
-    }
-    if ($mode === 'syriatel') {
-        $gsm = $walletTarget ?: (($accList['syriatel'][0]['cash_code'] ?? '') ?: ($accList['syriatel'][0]['gsm'] ?? ''));
-        if ($gsm === '') return ['verified' => false, 'reason' => 'رقم أو كود سيريتيل كاش غير محدد'];
-        $r = apiSyriaRequest($bot, 'GET', ['resource' => 'syriatel', 'action' => 'find_tx', 'gsm' => $gsm, 'tx' => $refClean]);
-        if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
-            $txObj = $r['data']['transaction'];
-            if (!isTxWithinAgeLimit($bot, $txObj['date'] ?? '')) return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
-            $rawAmt = (float)($txObj['amount'] ?? 0);
-            return ['verified' => true, 'provider' => 'syriatel', 'raw_amount' => $rawAmt, 'raw_currency' => 'SYP', 'amount' => $rawAmt];
-        }
-        return ['verified' => false, 'reason' => 'الحوالة غير واصلة إلى حساب سيريتيل كاش'];
-    }
-    $addr = $walletTarget ?: ($accList['shamcash'][0]['account_address'] ?? '');
-    if ($addr === '') return ['verified' => false, 'reason' => 'عنوان محفظة شام كاش غير محدد'];
-    $r = apiSyriaRequest($bot, 'GET', ['resource' => 'shamcash', 'action' => 'find_tx', 'account_address' => $addr, 'tx' => $refClean]);
-    if (!empty($r['ok']) && !empty($r['data']['found']) && !empty($r['data']['transaction'])) {
-        $txObj = $r['data']['transaction'];
-        if (!isTxWithinAgeLimit($bot, $txObj['datetime'] ?? '')) return ['verified' => false, 'reason' => 'الحوالة أقدم من العمر المسموح'];
-        $rawAmt = (float)($txObj['amount'] ?? 0);
-        $curr = strtoupper((string)($txObj['currency'] ?? 'SYP'));
-        return ['verified' => true, 'provider' => 'shamcash', 'raw_amount' => $rawAmt, 'raw_currency' => $curr, 'amount' => convertUsdToBotCurrency($bot, $rawAmt, $curr)];
-    }
-    return ['verified' => false, 'reason' => 'الحوالة غير واصلة إلى عنوان شام كاش'];
-}
-
-function apiSyriaAutoPayout($bot, $walletAddress, $botNetAmount, $methodName = '', $providerHint = '', $existingIdempotencyKey = '') {
-    $idemKey = $existingIdempotencyKey ?: generateUuidV4();
-    $accList = getApiSyriaAccounts($bot);
-    $prov = strtolower(trim($providerHint));
-    if ($prov === '') {
-        $comb = strtolower($methodName . ' ' . $walletAddress);
-        $prov = (strpos($comb, 'syriatel') !== false || strpos($comb, 'سيريتيل') !== false) ? 'syriatel' : 'shamcash';
-    }
-    if ($prov === 'shamcash' && !empty($accList['shamcash'][0]['account_address'])) {
-        $srcAddr = $accList['shamcash'][0]['account_address'];
-        $useUsd = (strpos(strtolower($methodName), 'usd') !== false || strpos(strtolower($methodName), 'دولار') !== false);
-        $sendAmt = $useUsd ? convertBotCurrencyToUsd($bot, $botNetAmount) : (float)$botNetAmount;
-        $curr = $useUsd ? 'USD' : 'SYP';
-        $postData = ['idempotency_key' => $idemKey, 'account_address' => $srcAddr, 'receive_key' => trim($walletAddress), 'amount' => (string)$sendAmt, 'currency' => $curr];
-        if (!empty($bot['shamcash_confirm_code'])) $postData['confirm_code'] = (string)$bot['shamcash_confirm_code'];
-        $res = apiSyriaRequest($bot, 'POST', ['resource' => 'shamcash', 'action' => 'transfer'], $postData, false, $idemKey);
-        if (!empty($res['ok'])) return ['ok' => true, 'idempotency_key' => $idemKey, 'sent_amount' => $sendAmt, 'currency' => $curr];
-        return ['ok' => false, 'uncertain' => true, 'idempotency_key' => $idemKey, 'error' => $res['error'] ?? 'تعذر تأكيد تحويل شام كاش'];
-    }
-    if ($prov === 'syriatel' && !empty($accList['syriatel'][0]['gsm']) && !empty($bot['syriatel_pin'])) {
-        $srcGsm = !empty($accList['syriatel'][0]['cash_code']) ? $accList['syriatel'][0]['cash_code'] : $accList['syriatel'][0]['gsm'];
-        $sendAmt = (float)$botNetAmount;
-        $postData = ['idempotency_key' => $idemKey, 'gsm' => $srcGsm, 'to_gsm' => trim($walletAddress), 'amount' => (string)$sendAmt, 'pin_code' => (string)$bot['syriatel_pin']];
-        $res = apiSyriaRequest($bot, 'POST', ['resource' => 'syriatel', 'action' => 'transfer_cash'], $postData, false, $idemKey);
-        if (!empty($res['ok'])) return ['ok' => true, 'idempotency_key' => $idemKey, 'sent_amount' => $sendAmt, 'currency' => 'SYP'];
-        return ['ok' => false, 'uncertain' => true, 'idempotency_key' => $idemKey, 'error' => $res['error'] ?? 'تعذر تأكيد تحويل سيريتيل كاش'];
-    }
-    return ['ok' => false, 'uncertain' => false, 'idempotency_key' => $idemKey, 'error' => 'تحقق من ربط الحساب أو PIN في API SYRIA'];
-}
-
 function fmtSettingVal($val) {
     $num = (float)$val;
     if (floor($num) == $num) return number_format((int)$num);
     return rtrim(rtrim(number_format($num, 2, '.', ','), '0'), '.');
-}
-
-function getGroupSlots() {
-    return [
-        'group_new_users'     => ['label' => 'مستخدمين جدد', 'field' => 'group_new_users'],
-        'group_new_accounts'  => ['label' => 'حسابات إيشانسي الجديدة', 'field' => 'group_new_accounts'],
-        'group_shamcash'      => ['label' => 'إيداعات شام كاش', 'field' => 'group_shamcash'],
-        'group_usdt'          => ['label' => 'إيداعات USDT', 'field' => 'group_usdt'],
-        'group_withdraws'     => ['label' => 'طلبات السحب', 'field' => 'group_withdraws'],
-        'group_site_ops'      => ['label' => 'تعبئة وسحب الموقع', 'field' => 'group_site_ops'],
-        'group_alerts'        => ['label' => 'الإيداعات المرفوضة والأعطال', 'field' => 'group_alerts'],
-        'group_support'       => ['label' => 'رسائل الدعم', 'field' => 'group_support'],
-    ];
-}
-
-function formatGroupStatusText($bot, $targetChatId = '') {
-    $slots = getGroupSlots();
-    $botTitle = htmlspecialchars($bot['name'] ?: 'بوت');
-    $txt = "🔗 <b>ربط الكروبات — {$botTitle}</b>\n";
-    if ($targetChatId !== '') $txt .= "🆔 آيدي الكروب الحالي: <code>{$targetChatId}</code>\n";
-    $txt .= "\n";
-
-    foreach ($slots as $key => $info) {
-        $val = trim((string)($bot[$info['field']] ?? ''));
-        if ($val === '' && $key === 'group_shamcash') $val = trim((string)($bot['group_deposits'] ?? ''));
-        $txt .= "📌 <b>{$info['label']}</b>\n";
-        $txt .= ($val !== '' ? "✅ <code>{$val}</code>" : "❌ غير مربوط") . "\n\n";
-    }
-
-    $txt .= "ℹ️ للربط: ارفع البوت مشرف بالكروب، واكتب جوّاه <code>/linnk</code> واختار دوره.";
-    return $txt;
-}
-
-function getLinkKeyboard($targetChatId) {
-    $cid = (string)$targetChatId;
-    return ['inline_keyboard' => [
-        [['text' => '👤 مستخدمين جدد', 'callback_data' => "lnk_group_new_users_{$cid}"], ['text' => '🎮 حسابات جديدة', 'callback_data' => "lnk_group_new_accounts_{$cid}"]],
-        [['text' => '🏦 إيداعات شام كاش', 'callback_data' => "lnk_group_shamcash_{$cid}"], ['text' => '💎 إيداعات USDT', 'callback_data' => "lnk_group_usdt_{$cid}"]],
-        [['text' => '📤 طلبات السحب', 'callback_data' => "lnk_group_withdraws_{$cid}"], ['text' => '🔄 تعبئة وسحب الموقع', 'callback_data' => "lnk_group_site_ops_{$cid}"]],
-        [['text' => '🚫 المرفوضة والأعطال', 'callback_data' => "lnk_group_alerts_{$cid}"], ['text' => '💬 رسائل الدعم', 'callback_data' => "lnk_group_support_{$cid}"]],
-        [['text' => '🗑️ إلغاء ربط هذا الكروب', 'callback_data' => "lnk_unlink_{$cid}"]]
-    ]];
 }
 
 function setState(&$db, $botId, $tgId, $step, $temp = [], $persist = true) {
@@ -785,7 +592,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($reqBody),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 2.0,
+        CURLOPT_CONNECTTIMEOUT => 2.5,
         CURLOPT_TIMEOUT => $timeoutSec,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
@@ -818,14 +625,14 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
 }
 
 function siteReadAgentWallet(&$bot, &$dbRef = null) {
-    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', 10);
+    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', 12);
     return (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
 }
 
 function siteReadPlayerInfo(&$bot, $u, &$dbRef = null) {
     $pid = (string)($u['site_player_id'] ?: ($u['site_username'] ?? ''));
     if ($pid === '') return ['ok' => false, 'balance' => null, 'currency' => ($bot['currency'] ?: 'NPS'), 'error' => 'معرف اللاعب غير متوفر'];
-    $r = siteBridgeAction($bot, 'player_wallet', ['player_id' => $pid], $dbRef, 'رصيد اللاعب', 10);
+    $r = siteBridgeAction($bot, 'player_wallet', ['player_id' => $pid], $dbRef, 'رصيد اللاعب', 12);
     if (!empty($r['ok'])) {
         $bal = (isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
         $cur = !empty($r['currency']) ? (string)$r['currency'] : ($bot['currency'] ?: 'NPS');
@@ -844,7 +651,7 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'status_label' => 'فاشل ❌', 'reason' => 'بيانات الكاشيرة غير مكتملة'];
     }
-    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'فحص الكاشيرة', 10);
+    $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'فحص الكاشيرة', 12);
     if (!empty($r['ok'])) {
         $balStr = (isset($r['balance']) && is_numeric($r['balance'])) ? fmtSettingVal((float)$r['balance']) : 'متصل';
         return ['ok' => true, 'status_label' => 'ناجح ✅', 'balance' => $balStr, 'ms' => $r['elapsed_ms'] ?? 0, 'reason' => ''];
@@ -852,23 +659,72 @@ function testCashierConnectionDetailed(&$bot, &$dbRef = null) {
     return ['ok' => false, 'status_label' => 'فاشل ❌', 'ms' => $r['elapsed_ms'] ?? 0, 'reason' => (string)($r['error'] ?? 'فشل الاتصال')];
 }
 
+function getSiteOpsGroupId($bot) {
+    $g = trim((string)($bot['group_site_ops'] ?? ''));
+    if ($g === '') $g = trim((string)($bot['group_deposits'] ?? ''));
+    return $g;
+}
+
 function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null) {
-    if ($chatId === '') return;
+    $targetChat = trim((string)$chatId);
+    if ($targetChat === '') return;
     $nowBal  = siteReadAgentWallet($bot, $dbRef);
     $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
-    $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : '؟';
-    $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : '؟';
+    $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : 'غير متوفر';
+    $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : 'غير مسجل سابقاً';
     $diffLine = '';
     if ($prevBal !== null && $nowBal !== null) {
         $diffVal = round($nowBal - $prevBal, 2);
         $sign = ($diffVal > 0) ? '+' : '';
         $diffLine = "\n📉 الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
     }
-    sendMsg($bot['token'], $chatId, "🏦 <b>تقرير رصيد الكاشيرة</b>\n• الرصيد الحالي: <code>{$nowTxt}</code>\n• قبل شقد كان: <code>{$prevTxt}</code>{$diffLine}");
+    sendMsg($bot['token'], $targetChat, "🏦 <b>رصيد الكاشيرة</b>\n• الرصيد الحالي: <code>{$nowTxt}</code>\n• قبل شقد كان: <code>{$prevTxt}</code>{$diffLine}");
     if ($nowBal !== null) {
         $bot['last_cashier_group_bal'] = $nowBal;
         saveDB($db);
     }
+}
+
+function getGroupSlots() {
+    return [
+        'group_new_users'     => ['label' => 'مستخدمين جدد', 'field' => 'group_new_users'],
+        'group_new_accounts'  => ['label' => 'حسابات إيشانسي الجديدة', 'field' => 'group_new_accounts'],
+        'group_shamcash'      => ['label' => 'إيداعات شام كاش', 'field' => 'group_shamcash'],
+        'group_usdt'          => ['label' => 'إيداعات USDT', 'field' => 'group_usdt'],
+        'group_withdraws'     => ['label' => 'طلبات السحب', 'field' => 'group_withdraws'],
+        'group_site_ops'      => ['label' => 'تعبئة وسحب الموقع', 'field' => 'group_site_ops'],
+        'group_alerts'        => ['label' => 'الإيداعات المرفوضة والأعطال', 'field' => 'group_alerts'],
+        'group_support'       => ['label' => 'رسائل الدعم', 'field' => 'group_support'],
+    ];
+}
+
+function formatGroupStatusText($bot, $targetChatId = '') {
+    $slots = getGroupSlots();
+    $botTitle = htmlspecialchars($bot['name'] ?: 'بوت');
+    $txt = "🔗 <b>ربط الكروبات — {$botTitle}</b>\n";
+    if ($targetChatId !== '') $txt .= "🆔 آيدي الكروب الحالي: <code>{$targetChatId}</code>\n";
+    $txt .= "\n";
+
+    foreach ($slots as $key => $info) {
+        $val = trim((string)($bot[$info['field']] ?? ''));
+        if ($val === '' && $key === 'group_shamcash') $val = trim((string)($bot['group_deposits'] ?? ''));
+        $txt .= "📌 <b>{$info['label']}</b>\n";
+        $txt .= ($val !== '' ? "✅ <code>{$val}</code>" : "❌ غير مربوط") . "\n\n";
+    }
+
+    $txt .= "ℹ️ للربط: ارفع البوت مشرف بالكروب، واكتب جوّاه <code>/linnk</code> واختار دوره.";
+    return $txt;
+}
+
+function getLinkKeyboard($targetChatId) {
+    $cid = (string)$targetChatId;
+    return ['inline_keyboard' => [
+        [['text' => '👤 مستخدمين جدد', 'callback_data' => "lnk_group_new_users_{$cid}"], ['text' => '🎮 حسابات جديدة', 'callback_data' => "lnk_group_new_accounts_{$cid}"]],
+        [['text' => '🏦 إيداعات شام كاش', 'callback_data' => "lnk_group_shamcash_{$cid}"], ['text' => '💎 إيداعات USDT', 'callback_data' => "lnk_group_usdt_{$cid}"]],
+        [['text' => '📤 طلبات السحب', 'callback_data' => "lnk_group_withdraws_{$cid}"], ['text' => '🔄 تعبئة وسحب الموقع', 'callback_data' => "lnk_group_site_ops_{$cid}"]],
+        [['text' => '🚫 المرفوضة والأعطال', 'callback_data' => "lnk_group_alerts_{$cid}"], ['text' => '💬 رسائل الدعم', 'callback_data' => "lnk_group_support_{$cid}"]],
+        [['text' => '🗑️ إلغاء ربط هذا الكروب', 'callback_data' => "lnk_unlink_{$cid}"]]
+    ]];
 }
 
 function sendGroupAlert(&$db, &$bot, $slotKey, $text, $kb = null) {
@@ -1324,22 +1180,13 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
     if (!$update) exit('OK');
     $token = $bot['token'];
 
-    if (isset($update['callback_query'])) {
-        ackCb($token, $update['callback_query']['id'] ?? '');
-    }
-
-    if (function_exists('fastcgi_finish_request')) {
-        header('Content-Type: text/plain; charset=utf-8');
-        echo 'OK';
-        fastcgi_finish_request();
-    }
-
     $isAdmin = function($tgId) use ($bot) {
         return in_array((string)$tgId, array_map('strval', $bot['admins'] ?? []));
     };
 
     if (isset($update['callback_query'])) {
         $cb = $update['callback_query'];
+        ackCb($token, $cb['id'] ?? '');
         $data = $cb['data'] ?? '';
         $chatId = $cb['message']['chat']['id'];
         $msgId = $cb['message']['message_id'];
@@ -1370,11 +1217,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if ($dbDirty) saveDB($db);
                 editMsg($token, $chatId, $msgId, "⚠️ انتهت المسودة.", getAdminMainKeyboard($bot));
             }
-            exit;
+            exit('OK');
         } elseif ($data === 'abc_confirm_no' && $isAdmin($tgId)) {
             setState($db, $botId, $tgId, '', [], $dbDirty);
             editMsg($token, $chatId, $msgId, "❌ تم إلغاء الإذاعة.", getAdminMainKeyboard($bot));
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^abulk_(c1|c2|run)_([a-z0-9_]+)$/', $data, $m) && $isAdmin($tgId)) {
@@ -1383,7 +1230,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             elseif ($stage === 'c2') editMsg($token, $chatId, $msgId, "🚨 <b>تأكيد نهائي (2/2)</b>", getBulkMenuKeyboard('confirm2', $actKey));
             else editMsg($token, $chatId, $msgId, executeBulkAction($db, $bot, $actKey), [['inline_keyboard' => [[['text' => '🔙 عمليات جماعية', 'callback_data' => 'a_bulk_menu']]]]['inline_keyboard']]);
             if ($dbDirty) saveDB($db);
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^aplayers_p_(\d+)_(0|1)$/', $data, $m) && $isAdmin($tgId)) {
@@ -1391,7 +1238,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             $resP = buildAllPlayersText($db, $bot, $pNum, $liveFlag);
             editMsg($token, $chatId, $msgId, $resP['text'], getAllPlayersKeyboard($resP['page'], $resP['pages'], $liveFlag));
             if ($liveFlag || $dbDirty) saveDB($db);
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^amoney_p_(today|7d|30d|all|days)$/', $data, $m) && $isAdmin($tgId)) {
@@ -1403,7 +1250,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 editMsg($token, $chatId, $msgId, buildMoneyReportText($db, $bot, $pMode), getMoneyStatsKeyboard($pMode));
                 if ($dbDirty) saveDB($db);
             }
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^ubtn_(pick|tog|reset|preview)(?:_(\d+))?$/', $data, $m) && $isAdmin($tgId)) {
@@ -1435,11 +1282,11 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if ($dbDirty) saveDB($db);
                 sendMsg($token, $chatId, "👀 <b>المعاينة:</b>", getUserMainKeyboard($bot, $user));
             }
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^lnk_(group_[a-z_]+)_(-?\d+)$/', $data, $m)) {
-            if (!$isAdmin($tgId)) exit;
+            if (!$isAdmin($tgId)) exit('OK');
             $slotKey = $m[1]; $targetCid = $m[2]; $slots = getGroupSlots();
             if (isset($slots[$slotKey])) {
                 $bot[$slots[$slotKey]['field']] = $targetCid;
@@ -1450,15 +1297,15 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                     sendCashierBalanceReportToGroup($db, $bot, $targetCid, $db);
                 }
             }
-            exit;
+            exit('OK');
         } elseif (preg_match('/^lnk_unlink_(-?\d+)$/', $data, $m)) {
-            if (!$isAdmin($tgId)) exit;
+            if (!$isAdmin($tgId)) exit('OK');
             $targetCid = $m[1];
             foreach (getGroupSlots() as $info) if ((string)($bot[$info['field']] ?? '') === (string)$targetCid) $bot[$info['field']] = '';
             if ((string)($bot['group_deposits'] ?? '') === (string)$targetCid) $bot['group_deposits'] = '';
             saveDB($db);
             editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
-            exit;
+            exit('OK');
         }
 
         if (preg_match('/^udep_pm_(\d+)$/', $data, $m)) {
@@ -1476,14 +1323,14 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 $cap = "💳 <b>{$pm['name']}</b>" . ($addr !== '' ? "\n<code>" . htmlspecialchars($addr) . "</code>" : "") . "\nأرسل رقم العملية:";
                 sendMethodCardToUser($token, $chatId, $pm, $cap);
             }
-            exit;
+            exit('OK');
         }
 
         if ($data === 'u_site_in_all') {
             if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ أنشئ حساباً أولاً."); }
             elseif (($user['balance'] ?? 0) <= 0) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ رصيدك 0."); }
             else siteDepositFromBot($db, $bot, $user, $botId, $chatId, $tgId, $user['full_name'] ?: '', (float)$user['balance']);
-            exit;
+            exit('OK');
         } elseif ($data === 'u_site_out_all') {
             if (empty($user['site_username'])) { if ($dbDirty) saveDB($db); sendMsg($token, $chatId, "⚠️ أنشئ حساباً أولاً."); }
             else {
@@ -1492,7 +1339,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if (empty($pInfo['ok']) || $siteBal <= 0) { saveDB($db); sendMsg($token, $chatId, "⚠️ لا يوجد رصيد على الموقع."); }
                 else siteWithdrawToBot($db, $bot, $user, $botId, $chatId, $tgId, $user['full_name'] ?: '', $siteBal);
             }
-            exit;
+            exit('OK');
         }
 
         if ($data === 'u_home') {
@@ -1585,7 +1432,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
             unset($tx);
         }
-        exit;
+        exit('OK');
     }
 
     if (isset($update['message'])) {
@@ -1595,15 +1442,15 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
 
         $cmdClean = strtolower(preg_replace('/@.+$/', '', $text));
         if (($cmdClean === '/linnk' || $cmdClean === '/link') && $chatId < 0) {
-            if (!$isAdmin($tgId)) { sendMsg($token, $chatId, "❌ هذا الأمر مخصص لمشرفي البوت فقط."); exit; }
+            if (!$isAdmin($tgId)) { sendMsg($token, $chatId, "❌ هذا الأمر مخصص لمشرفي البوت فقط."); exit('OK'); }
             sendMsg($token, $chatId, formatGroupStatusText($bot, $chatId), getLinkKeyboard($chatId));
-            exit;
+            exit('OK');
         }
 
-        $siteOpsGroup = trim((string)($bot['group_site_ops'] ?? ''));
-        if ($siteOpsGroup !== '' && (string)$chatId === $siteOpsGroup) {
-            sendCashierBalanceReportToGroup($db, $bot, $siteOpsGroup, $db);
-            exit;
+        $siteOpsGroup = getSiteOpsGroupId($bot);
+        if ($siteOpsGroup !== '' && (string)(int)$chatId === (string)(int)$siteOpsGroup) {
+            sendCashierBalanceReportToGroup($db, $bot, $chatId, $db);
+            exit('OK');
         }
 
         $uKey = "{$botId}_{$tgId}";
@@ -1621,13 +1468,13 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         }
         $user = &$db['users'][$uKey];
 
-        if ($text === '/admin' && $isAdmin($tgId)) { setState($db, $botId, $tgId, '', [], false); sendMsg($token, $chatId, "🛠️ <b>إدارة البوت - {$bot['name']}</b>", getAdminMainKeyboard($bot)); exit; }
+        if ($text === '/admin' && $isAdmin($tgId)) { setState($db, $botId, $tgId, '', [], false); sendMsg($token, $chatId, "🛠️ <b>إدارة البوت - {$bot['name']}</b>", getAdminMainKeyboard($bot)); exit('OK'); }
         if (strpos($text, '/start') === 0) {
             setState($db, $botId, $tgId, '', [], false);
             $bal = number_format((float)($user['balance'] ?? 0));
             $wMsg = trim((string)($bot['welcome_msg'] ?? "منور البوت ياملك 👋"));
             sendMsg($token, $chatId, "{$wMsg}\n\n💰 رصيدك: <b>{$bal}</b>", getUserMainKeyboard($bot, $user));
-            exit;
+            exit('OK');
         }
 
         $state = getState($db, $botId, $tgId);
@@ -1758,7 +1605,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             }
         }
     }
-    exit;
+    exit('OK');
 }
 
 // =========================================================================
