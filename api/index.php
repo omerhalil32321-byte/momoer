@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة المحدّثة: فحص رصيد الكاشيرة كل 5-15 ثانية + إرسال التقرير تلقائياً عند وجود فرق فقط (عبر ?cron_poll=1 أو رسائل المجموعة) + استجابة /linnk + تأكيد 3 مرات عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة المحدّثة: فحص رصيد الكاشيرة كل 5-15 ثانية + إرسال التقرير تلقائياً عند وجود فرق فقط (عبر ?cron_poll=1 أو رسائل المجموعة) + استجابة /linnk + تأكيد عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -282,47 +282,6 @@ function normalizeBot(&$bot) {
     if (!is_array($bot['payment_methods'] ?? null)) {
         $bot['payment_methods'] = [];
     }
-    foreach ($bot['payment_methods'] as &$pm) {
-        if (!array_key_exists('type', $pm) || !in_array($pm['type'], ['both', 'deposit', 'withdraw'], true)) {
-            $pm['type'] = 'both';
-        }
-        if (!array_key_exists('rate_pct', $pm)) {
-            $pm['rate_pct'] = $pm['bonus_pct'] ?? ($pm['fee_pct'] ?? null);
-        }
-        if (!array_key_exists('min_amt', $pm)) {
-            $pm['min_amt'] = 0;
-        }
-        if (!array_key_exists('auto_verify', $pm)) {
-            $pm['auto_verify'] = (($pm['mode'] ?? '') === 'auto') ? 1 : 0;
-        }
-        if (!array_key_exists('verify_mode', $pm) || !in_array($pm['verify_mode'], ['manual', 'shamcash', 'syriatel', 'usdt'], true)) {
-            $m = strtolower((string)($pm['mode'] ?? ''));
-            $p = strtolower((string)($pm['provider'] ?? ''));
-            $n = strtolower((string)($pm['name'] ?? ''));
-            if ($m !== 'auto') {
-                $pm['verify_mode'] = 'manual';
-            } elseif ($p === 'syriatel' || strpos($n, 'syriatel') !== false || strpos($n, 'سيريتيل') !== false) {
-                $pm['verify_mode'] = 'syriatel';
-            } elseif ($p === 'usdt' || strpos($n, 'usdt') !== false) {
-                $pm['verify_mode'] = 'usdt';
-            } else {
-                $pm['verify_mode'] = 'shamcash';
-            }
-        }
-        if (!array_key_exists('api_wallet', $pm)) {
-            $pm['api_wallet'] = $pm['address'] ?? '';
-        }
-        if (!array_key_exists('qr_image', $pm)) {
-            $pm['qr_image'] = $pm['qr_url'] ?? '';
-        }
-        if (!array_key_exists('instructions', $pm)) {
-            $pm['instructions'] = '';
-        }
-        if (!array_key_exists('active', $pm)) {
-            $pm['active'] = 1;
-        }
-    }
-    unset($pm);
 }
 
 function getDefaultDB() {
@@ -384,7 +343,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + فحص الرصيد كل 5-15 ثانية + الكاشيرة + API SYRIA
+// 3. دوال تلغرام + فحص الرصيد كل 5-15 ثانية + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -446,7 +405,7 @@ function resolveAlertTargetChat($bot) {
     return !empty($admins) ? (string)$admins[0] : '';
 }
 
-function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabel = '', $timeoutSec = 30) {
+function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabel = '', $timeoutSec = 12) {
     if (empty($bot['cashier_user']) || empty($bot['cashier_pass'])) {
         return ['ok' => false, 'error_type' => 'error', 'error' => 'بيانات الكاشيرة غير مكتملة'];
     }
@@ -471,12 +430,13 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($reqBody),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 1.5,
+        CURLOPT_CONNECTTIMEOUT => 2.0,
         CURLOPT_TIMEOUT => $timeoutSec,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
     $raw = curl_exec($ch);
     $curlErr = curl_error($ch);
+    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
 
     $parsed = json_decode($raw, true);
@@ -495,7 +455,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
         return $parsed;
     }
 
-    $errStr = $curlErr ?: 'انقطع الاتصال بجسر الكاشيرة';
+    $errStr = $curlErr ?: ("انقطع الاتصال بجسر الكاشيرة (HTTP {$httpCode})");
     if ($dbRef !== null && $opLabel !== '') {
         recordSpeedLog($dbRef, $bot['id'], $opLabel, $ms, 'انقطاع');
         recordErrorLog($dbRef, $bot['id'], $action, (string)($payload['player_id'] ?? ''), $errStr);
@@ -503,9 +463,12 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
     return ['ok' => false, 'error_type' => 'uncertain', 'elapsed_ms' => $ms, 'error' => $errStr];
 }
 
-function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 8) {
+function siteReadAgentWalletDetailed(&$bot, &$dbRef = null, $timeoutSec = 12) {
     $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', $timeoutSec);
-    return (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
+    if (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) {
+        return ['balance' => (float)$r['balance'], 'error' => ''];
+    }
+    return ['balance' => null, 'error' => (string)($r['error'] ?? 'تعذر قراءة الرصيد')];
 }
 
 function getSiteOpsGroupId($bot) {
@@ -521,19 +484,20 @@ function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null, $forcePoll = fal
     $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
 
     if (!$forcePoll && ($nowTs - $lastPoll) < $interval && $prevBal !== null) {
-        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'too_soon'];
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'too_soon', 'bridge_error' => ''];
     }
 
-    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
-    if ($fetchedBal === null) {
-        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
+    $read = siteReadAgentWalletDetailed($bot, $dbRef, 12);
+    if ($read['balance'] === null) {
+        $read = siteReadAgentWalletDetailed($bot, $dbRef, 12);
     }
 
     $bot['last_cashier_poll_ts'] = $nowTs;
+    $fetchedBal = $read['balance'];
 
     if ($fetchedBal === null) {
         saveDB($db);
-        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'read_null'];
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'read_null', 'bridge_error' => $read['error']];
     }
 
     $nowBal = round((float)$fetchedBal, 2);
@@ -553,7 +517,7 @@ function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null, $forcePoll = fal
     }
 
     saveDB($db);
-    return ['now' => $nowBal, 'prev' => $prevBal, 'changed' => $changed, 'diff' => $diffVal, 'reason' => $changed ? 'changed' : 'same_balance'];
+    return ['now' => $nowBal, 'prev' => $prevBal, 'changed' => $changed, 'diff' => $diffVal, 'reason' => $changed ? 'changed' : 'same_balance', 'bridge_error' => ''];
 }
 
 function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $senderLabel = '', $replyToMsgId = null, $forcePoll = false, $minIntervalSec = 10) {
@@ -625,7 +589,13 @@ if (isset($_GET['cron_poll'])) {
             );
             $results[] = ['bot_id' => $b['id'], 'changed' => true, 'prev' => $prevBal, 'now' => $nowBal, 'diff' => $diffVal];
         } else {
-            $results[] = ['bot_id' => $b['id'], 'changed' => false, 'now' => $snap['now'], 'reason' => $snap['reason'] ?? 'same_balance'];
+            $results[] = [
+                'bot_id' => $b['id'],
+                'changed' => false,
+                'now' => $snap['now'],
+                'reason' => $snap['reason'] ?? 'same_balance',
+                'bridge_error' => $snap['bridge_error'] ?? ''
+            ];
         }
     }
     unset($b);
