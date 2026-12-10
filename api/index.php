@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة المحدّثة: ربط /linnk + تقرير رصيد الكاشيرة عند وصول الرسائل في الكروب (قديش كان، وشقد هلق، وشقد الفرق) + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة المحدّثة: فحص رصيد الكاشيرة كل 5 ثوانٍ + إرسال التقرير تلقائياً عند تغيّر الرصيد فقط (عبر ?cron_poll=1 أو رسائل الكروب) + استجابة /linnk + تأكيد 3 مرات عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -343,7 +343,7 @@ function &getBotById(&$db, $id) {
 }
 
 // =========================================================================
-// 3. دوال تلغرام + تقرير رصيد الكاشيرة + الكاشيرة
+// 3. دوال تلغرام + فحص الرصيد كل 5 ثوانٍ + الكاشيرة
 // =========================================================================
 function tgReq($token, $method, $data = []) {
     $ch = curl_init("https://api.telegram.org/bot{$token}/{$method}");
@@ -462,7 +462,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
     return ['ok' => false, 'error_type' => 'uncertain', 'elapsed_ms' => $ms, 'error' => $errStr];
 }
 
-function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 8) {
+function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 5) {
     $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', $timeoutSec);
     return (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
 }
@@ -473,25 +473,67 @@ function getSiteOpsGroupId($bot) {
     return $g;
 }
 
+function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null) {
+    $nowTs = time();
+    $lastPoll = (int)($bot['last_cashier_poll_ts'] ?? 0);
+    $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
+
+    if (($nowTs - $lastPoll) < 5 && $prevBal !== null) {
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0];
+    }
+
+    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 5);
+    if ($fetchedBal === null) {
+        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 5);
+    }
+
+    $bot['last_cashier_poll_ts'] = $nowTs;
+
+    if ($fetchedBal === null) {
+        saveDB($db);
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0];
+    }
+
+    $nowBal = round((float)$fetchedBal, 2);
+    $changed = false;
+    $diffVal = 0.0;
+
+    if ($prevBal === null) {
+        $bot['last_cashier_group_bal'] = $nowBal;
+        $changed = true;
+    } else {
+        $prevRounded = round((float)$prevBal, 2);
+        $diffVal = round($nowBal - $prevRounded, 2);
+        if (abs($diffVal) > 0.0001) {
+            $changed = true;
+            $bot['last_cashier_group_bal'] = $nowBal;
+        }
+    }
+
+    saveDB($db);
+    return ['now' => $nowBal, 'prev' => $prevBal, 'changed' => $changed, 'diff' => $diffVal];
+}
+
 function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $senderLabel = '', $replyToMsgId = null) {
     $targetChat = trim((string)$chatId);
     if ($targetChat === '') return;
 
-    $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
-    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
-    if ($fetchedBal === null) {
-        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
+    $snap = pollCashierBalanceEvery5s($db, $bot, $dbRef);
+    if (empty($snap['changed'])) {
+        return;
     }
 
-    $nowBal = ($fetchedBal !== null) ? $fetchedBal : $prevBal;
+    $prevBal = $snap['prev'];
+    $nowBal  = $snap['now'];
+    $diffVal = $snap['diff'];
+
     $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : 'غير مسجل سابقاً';
     $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : 'غير متوفر';
 
     $diffLine = '';
     if ($prevBal !== null && $nowBal !== null) {
-        $diffVal = round($nowBal - $prevBal, 2);
         $sign = ($diffVal > 0) ? '+' : '';
-        $diffLine = "\n📉 شقد الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
+        $diffLine = "\n📉 الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
     }
     $fromLine = ($senderLabel !== '') ? ("\n👤 المرسل: <b>" . htmlspecialchars($senderLabel) . "</b>") : '';
 
@@ -502,12 +544,52 @@ function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $
         null,
         $replyToMsgId
     );
+}
 
-    if ($fetchedBal !== null) {
-        $bot['last_cashier_group_bal'] = $fetchedBal;
-        $bot['last_cashier_poll_ts'] = time();
-        saveDB($db);
+// =========================================================================
+// نقطة فحص تلقائي كل 5 ثوانٍ (تُستدعى من سكربت خارجي وتُرسل عند التغيّر فقط)
+// =========================================================================
+if (isset($_GET['cron_poll'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    $targetBotId = isset($_GET['bot_id']) ? (int)$_GET['bot_id'] : 0;
+    $results = [];
+
+    foreach ($db['bots'] as &$b) {
+        normalizeBot($b);
+        if (empty($b['is_active'])) continue;
+        if ($targetBotId > 0 && (int)$b['id'] !== $targetBotId) continue;
+
+        $grp = getSiteOpsGroupId($b);
+        if ($grp === '') continue;
+
+        $snap = pollCashierBalanceEvery5s($db, $b, $db);
+        if (!empty($snap['changed'])) {
+            $prevBal = $snap['prev'];
+            $nowBal  = $snap['now'];
+            $diffVal = $snap['diff'];
+
+            $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : 'غير مسجل سابقاً';
+            $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : 'غير متوفر';
+            $diffLine = '';
+            if ($prevBal !== null && $nowBal !== null) {
+                $sign = ($diffVal > 0) ? '+' : '';
+                $diffLine = "\n📉 الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
+            }
+
+            sendMsg(
+                $b['token'],
+                $grp,
+                "🏦 <b>تقرير رصيد الكاشيرة</b>\n• قديش كان: <code>{$prevTxt}</code>\n• وشقد هلق: <code>{$nowTxt}</code>{$diffLine}"
+            );
+            $results[] = ['bot_id' => $b['id'], 'changed' => true, 'now' => $nowBal, 'diff' => $diffVal];
+        } else {
+            $results[] = ['bot_id' => $b['id'], 'changed' => false];
+        }
     }
+    unset($b);
+
+    echo json_encode(['ok' => true, 'results' => $results], JSON_UNESCAPED_UNICODE);
+    exit;
 }
 
 function getGroupSlots() {
@@ -688,7 +770,7 @@ if ($isLogged && $_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
     <div class="wrap">
         <?php if ($flash) echo "<div class='alert'>{$flash}</div>"; ?>
-        <div class="card">تم تحديث ملف <code>api/index.php</code> وتفعيل استجابة أمر <code>/linnk</code> وإرسال تقرير رصيد الكاشيرة (قديش كان، وشقد هلق، وشقد الفرق).</div>
+        <div class="card">تم تحديث <code>api/index.php</code> لفحص رصيد الكاشيرة كل 5 ثوانٍ وإرسال التقرير تلقائياً عند تغيّر الرصيد فقط (عبر <code>?cron_poll=1</code> أو عند وصول رسائل في الكروب).</div>
     </div>
 <?php endif; ?>
 </body>
