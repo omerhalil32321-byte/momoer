@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة المحدّثة: جروب خاص لتقرير رصيد الكاشيرة + فحص كل 15 ثانية + إرسال التقرير عند التغيّر فقط دون رسائل + استجابة /linnk + تأكيد عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud
+ * النسخة الكاملة الشاملة المحدّثة: جروب خاص لتقرير رصيد الكاشيرة + ربط فوري عبر /linnk + فحص كل 15 ثانية + إرسال التقرير عند التغيّر فقط دون رسائل + تأكيد عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -645,6 +645,15 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 if ($slotKey === 'group_shamcash') $bot['group_deposits'] = $targetCid;
                 saveDB($db);
                 editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
+                if ($slotKey === 'group_cashier_report') {
+                    $snap = pollCashierBalanceEvery15s($db, $bot, $db, true, 15);
+                    if ($snap['now'] !== null) {
+                        $nowTxt = fmtSettingVal($snap['now']);
+                        sendMsg($token, $targetCid, "✅ تم ربط هذا الجروب لتقارير تغيّر رصيد الكاشيرة (كل 15 ثانية).\n💰 الرصيد الحالي المسجل: <code>{$nowTxt}</code>");
+                    } else {
+                        sendMsg($token, $targetCid, "✅ تم ربط هذا الجروب لتقارير تغيّر رصيد الكاشيرة (كل 15 ثانية).");
+                    }
+                }
             }
             exit('OK');
         } elseif (preg_match('/^lnk_unlink_(-?\d+)$/', $data, $m)) {
