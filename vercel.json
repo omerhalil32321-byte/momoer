@@ -1,7 +1,12 @@
 {
   "functions": {
-    "api/*.php": {
-      "runtime": "vercel-php@0.7.2"
+    "api/index.php": {
+      "runtime": "vercel-php@0.7.1",
+      "maxDuration": 30
+    },
+    "api/cashier.py": {
+      "runtime": "python3.12",
+      "maxDuration": 30
     }
   },
   "rewrites": [
