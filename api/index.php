@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة: جميع ميزات البوت واللوحة الخارجية + الرد على رسائل البوتات والمستخدمين في الكروب برصيد الكاشيرة (قديش كان، وشقد هلق، وشقد الفرق) + ربط /linnk + تأكيد 3 مرات عند الانقطاع + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة المحدّثة: الرد على رسائل البوتات والمستخدمين في الكروب بتقرير رصيد الكاشيرة (قديش كان، وشقد هلق، وشقد الفرق) + استجابة /linnk + تأكيد 3 مرات عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -393,8 +393,8 @@ function tgReq($token, $method, $data = []) {
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($data),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 1.0,
-        CURLOPT_TIMEOUT => 3.0
+        CURLOPT_CONNECTTIMEOUT => 1.5,
+        CURLOPT_TIMEOUT => 8.0
     ]);
     $res = curl_exec($ch);
     curl_close($ch);
@@ -594,7 +594,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($reqBody),
         CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 1.0,
+        CURLOPT_CONNECTTIMEOUT => 1.5,
         CURLOPT_TIMEOUT => $timeoutSec,
         CURLOPT_SSL_VERIFYPEER => false
     ]);
@@ -626,7 +626,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
     return ['ok' => false, 'error_type' => 'uncertain', 'elapsed_ms' => $ms, 'error' => $errStr];
 }
 
-function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 3) {
+function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 8) {
     $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', $timeoutSec);
     return (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
 }
@@ -672,11 +672,15 @@ function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $
     if ($targetChat === '') return;
 
     $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
-    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 3);
-    $nowBal = ($fetchedBal !== null) ? $fetchedBal : $prevBal;
+    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
+    if ($fetchedBal === null) {
+        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
+    }
 
+    $nowBal = ($fetchedBal !== null) ? $fetchedBal : $prevBal;
     $prevTxt = ($prevBal !== null) ? fmtSettingVal($prevBal) : 'غير مسجل سابقاً';
     $nowTxt  = ($nowBal !== null) ? fmtSettingVal($nowBal) : 'غير متوفر';
+
     $diffLine = '';
     if ($prevBal !== null && $nowBal !== null) {
         $diffVal = round($nowBal - $prevBal, 2);
@@ -684,7 +688,14 @@ function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $
         $diffLine = "\n📉 شقد الفرق: <b>{$sign}" . fmtSettingVal($diffVal) . "</b>";
     }
     $fromLine = ($senderLabel !== '') ? ("\n👤 المرسل: <b>" . htmlspecialchars($senderLabel) . "</b>") : '';
-    sendMsg($bot['token'], $targetChat, "🏦 <b>رصيد الكاشيرة</b>\n• قديش كان: <code>{$prevTxt}</code>\n• وشقد هلق: <code>{$nowTxt}</code>{$diffLine}{$fromLine}", null, $replyToMsgId);
+
+    sendMsg(
+        $bot['token'],
+        $targetChat,
+        "🏦 <b>تقرير رصيد الكاشيرة</b>\n• قديش كان: <code>{$prevTxt}</code>\n• وشقد هلق: <code>{$nowTxt}</code>{$diffLine}{$fromLine}",
+        null,
+        $replyToMsgId
+    );
 
     if ($fetchedBal !== null) {
         $bot['last_cashier_group_bal'] = $fetchedBal;
@@ -1439,7 +1450,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
         exit('OK');
     }
 
-    $msg = $update['message'] ?? ($update['edited_message'] ?? ($update['channel_post'] ?? null));
+    $msg = $update['message'] ?? ($update['edited_message'] ?? ($update['channel_post'] ?? ($update['edited_channel_post'] ?? null)));
     if (is_array($msg) && isset($msg['chat']['id'])) {
         $chatId = $msg['chat']['id'];
         $msgId = $msg['message_id'] ?? null;
@@ -1457,7 +1468,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             exit('OK');
         }
 
-        // رد فوري على أي رسالة تصل إلى الكروب المربوط (من بوت آخر أو من مستخدم) برصيد الكاشيرة: قديش كان، وشقد هلق، وشقد الفرق
+        // رد على أي رسالة تصل إلى الكروب المربوط (من بوت آخر أو من مستخدم) برصيد الكاشيرة: قديش كان، وشقد هلق، وشقد الفرق
         $siteOpsGroup = getSiteOpsGroupId($bot);
         if ($chatId < 0 && $siteOpsGroup !== '' && (string)(int)$chatId === (string)(int)$siteOpsGroup) {
             sendCashierBalanceReportToGroup($db, $bot, $chatId, $db, $fullName, $msgId);
