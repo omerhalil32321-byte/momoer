@@ -1,7 +1,7 @@
 <?php
 /**
  * مركز البوتات - لوحة إدارة بوتات الكاشيرة (Ichancy)
- * النسخة الكاملة الشاملة المحدّثة: فحص رصيد الكاشيرة كل 5 ثوانٍ + إرسال التقرير تلقائياً عند تغيّر الرصيد فقط (عبر ?cron_poll=1 أو رسائل المجموعة) + استجابة /linnk + تأكيد 3 مرات عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
+ * النسخة الكاملة الشاملة المحدّثة: فحص رصيد الكاشيرة + إرسال التقرير تلقائياً عند تغيّر الرصيد فقط (عبر ?cron_poll=1 أو رسائل المجموعة) + استجابة /linnk + تأكيد 3 مرات عند الانقطاع + جميع الميزات والإعدادات + TiDB Cloud + جسر Python
  */
 
 date_default_timezone_set('Asia/Damascus');
@@ -626,7 +626,7 @@ function siteBridgeAction(&$bot, $action, $payload = [], &$dbRef = null, $opLabe
     return ['ok' => false, 'error_type' => 'uncertain', 'elapsed_ms' => $ms, 'error' => $errStr];
 }
 
-function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 5) {
+function siteReadAgentWallet(&$bot, &$dbRef = null, $timeoutSec = 8) {
     $r = siteBridgeAction($bot, 'agent_balance', [], $dbRef, 'رصيد الكاشيرة', $timeoutSec);
     return (!empty($r['ok']) && isset($r['balance']) && is_numeric($r['balance'])) ? (float)$r['balance'] : null;
 }
@@ -667,25 +667,25 @@ function getSiteOpsGroupId($bot) {
     return $g;
 }
 
-function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null) {
+function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null, $forcePoll = false) {
     $nowTs = time();
     $lastPoll = (int)($bot['last_cashier_poll_ts'] ?? 0);
     $prevBal = (isset($bot['last_cashier_group_bal']) && is_numeric($bot['last_cashier_group_bal'])) ? (float)$bot['last_cashier_group_bal'] : null;
 
-    if (($nowTs - $lastPoll) < 5 && $prevBal !== null) {
-        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0];
+    if (!$forcePoll && ($nowTs - $lastPoll) < 5 && $prevBal !== null) {
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'too_soon'];
     }
 
-    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 5);
+    $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
     if ($fetchedBal === null) {
-        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 5);
+        $fetchedBal = siteReadAgentWallet($bot, $dbRef, 8);
     }
 
     $bot['last_cashier_poll_ts'] = $nowTs;
 
     if ($fetchedBal === null) {
         saveDB($db);
-        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0];
+        return ['now' => $prevBal, 'prev' => $prevBal, 'changed' => false, 'diff' => 0.0, 'reason' => 'read_null'];
     }
 
     $nowBal = round((float)$fetchedBal, 2);
@@ -705,14 +705,14 @@ function pollCashierBalanceEvery5s(&$db, &$bot, &$dbRef = null) {
     }
 
     saveDB($db);
-    return ['now' => $nowBal, 'prev' => $prevBal, 'changed' => $changed, 'diff' => $diffVal];
+    return ['now' => $nowBal, 'prev' => $prevBal, 'changed' => $changed, 'diff' => $diffVal, 'reason' => $changed ? 'changed' : 'same_balance'];
 }
 
-function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $senderLabel = '', $replyToMsgId = null) {
+function sendCashierBalanceReportToGroup(&$db, &$bot, $chatId, &$dbRef = null, $senderLabel = '', $replyToMsgId = null, $forcePoll = false) {
     $targetChat = trim((string)$chatId);
     if ($targetChat === '') return;
 
-    $snap = pollCashierBalanceEvery5s($db, $bot, $dbRef);
+    $snap = pollCashierBalanceEvery5s($db, $bot, $dbRef, $forcePoll);
     if (empty($snap['changed'])) {
         return;
     }
@@ -756,7 +756,7 @@ if (isset($_GET['cron_poll'])) {
         $grp = getSiteOpsGroupId($b);
         if ($grp === '') continue;
 
-        $snap = pollCashierBalanceEvery5s($db, $b, $db);
+        $snap = pollCashierBalanceEvery5s($db, $b, $db, true);
         if (!empty($snap['changed'])) {
             $prevBal = $snap['prev'];
             $nowBal  = $snap['now'];
@@ -775,9 +775,9 @@ if (isset($_GET['cron_poll'])) {
                 $grp,
                 "🏦 <b>تقرير رصيد الكاشيرة</b>\n• قديش كان: <code>{$prevTxt}</code>\n• وشقد هلق: <code>{$nowTxt}</code>{$diffLine}"
             );
-            $results[] = ['bot_id' => $b['id'], 'changed' => true, 'now' => $nowBal, 'diff' => $diffVal];
+            $results[] = ['bot_id' => $b['id'], 'changed' => true, 'prev' => $prevBal, 'now' => $nowBal, 'diff' => $diffVal];
         } else {
-            $results[] = ['bot_id' => $b['id'], 'changed' => false];
+            $results[] = ['bot_id' => $b['id'], 'changed' => false, 'now' => $snap['now'], 'reason' => $snap['reason'] ?? 'same_balance'];
         }
     }
     unset($b);
@@ -837,7 +837,7 @@ function sendGroupAlert(&$db, &$bot, $slotKey, $text, $kb = null) {
     if ($target !== '') {
         $res = sendMsg($bot['token'], $target, $text, $kb);
         if ($slotKey === 'group_site_ops') {
-            sendCashierBalanceReportToGroup($db, $bot, $target, $db);
+            sendCashierBalanceReportToGroup($db, $bot, $target, $db, '', null, true);
         }
         return $res;
     }
@@ -1392,7 +1392,7 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
                 saveDB($db);
                 editMsg($token, $chatId, $msgId, formatGroupStatusText($bot, $targetCid), getLinkKeyboard($targetCid));
                 if ($slotKey === 'group_site_ops') {
-                    sendCashierBalanceReportToGroup($db, $bot, $targetCid, $db, 'ربط الكروب');
+                    sendCashierBalanceReportToGroup($db, $bot, $targetCid, $db, 'ربط الكروب', null, true);
                 }
             }
             exit('OK');
@@ -1550,10 +1550,10 @@ if (isset($_GET['webhook']) && isset($_GET['bot_id'])) {
             exit('OK');
         }
 
-        // فحص الرصيد كل 5 ثوانٍ وإرسال التقرير عند تغيّر الرصيد فقط عند وصول رسالة في المجموعة المربوطة
+        // فحص الرصيد وإرسال التقرير عند تغيّر الرصيد فقط عند وصول رسالة في المجموعة المربوطة
         $siteOpsGroup = getSiteOpsGroupId($bot);
         if ($chatId < 0 && $siteOpsGroup !== '' && (string)(int)$chatId === (string)(int)$siteOpsGroup) {
-            sendCashierBalanceReportToGroup($db, $bot, $chatId, $db, $fullName, $msgId);
+            sendCashierBalanceReportToGroup($db, $bot, $chatId, $db, $fullName, $msgId, false);
             exit('OK');
         }
 
