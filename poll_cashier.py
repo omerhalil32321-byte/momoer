@@ -2,8 +2,8 @@ import time
 import urllib.request
 import urllib.error
 
-URL = "https://YOUR_DOMAIN/?cron_poll=1"
-INTERVAL = 10
+URL = "https://momoer-bice.vercel.app/?cron_poll=1"
+INTERVAL = 10  # بين 5 و15 ثانية
 
 while True:
     t0 = time.time()
